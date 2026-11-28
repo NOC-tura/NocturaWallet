@@ -7,7 +7,9 @@
  */
 import {ComputeBudgetProgram, Keypair, PublicKey} from '@solana/web3.js';
 import {networkFeeLamports} from '../../../../core/solana/transfer';
-import {sendFeeFor} from '../sendFee';
+import {SendFeeChangedError, sendFeeFor} from '../sendFee';
+import {usePresaleStore} from '../../../store/zustand/presaleStore';
+import {getTransferMarkupLamports} from '../transactionBuilder';
 import {SendSignerMismatchError, submitTransparentTransfer} from '../sendTransaction';
 import {KeychainManager} from '../../keychain/keychainModule';
 import {base58} from '@scure/base';
@@ -63,6 +65,7 @@ const sol = (account: number, expectedSigner: string) => ({
   priorityFee: 0,
   scheme: {kind: 'slip10' as const, account},
   expectedSigner,
+  expectedMarkupLamports: 0n,
 });
 const TEST_MINT = 'ERkpCFGaoWmeZPhKTUHumrqHTP1QmyHVhMJUnxbRPKCs';
 const spl = (account: number, expectedSigner: string) => ({
@@ -75,6 +78,7 @@ const spl = (account: number, expectedSigner: string) => ({
   priorityFee: 0,
   scheme: {kind: 'slip10' as const, account},
   expectedSigner,
+  expectedMarkupLamports: 0n,
 });
 const allZero = (b: Uint8Array): boolean => b.every(x => x === 0);
 
@@ -162,4 +166,29 @@ it.each([
   const shown = sendFeeFor({...shape, priorityLevel: 'normal', priorityFeeMicroLamports: 50_000, markupLamports: '0', tokenAccountRentLamports: '1488440'});
   expect(shown.networkLamports).toBe(networkFeeLamports(1, signedPrice, signedLimit));
   expect(shown.networkLamports).toBe(expected);
+});
+
+describe('send-fee-truth D10 — the signer signs only the Noctura fee the user was shown (owner 2026-11-28)', () => {
+  afterEach(() => usePresaleStore.setState({tgeStatus: 'pre_tge', isZeroFeeEligible: false}));
+
+  it('Review Focus 5: shown 0, charged now > 0 → E_SEND_FEE_CHANGED; nothing built, signed or sent; the key is zero-filled', async () => {
+    usePresaleStore.setState({tgeStatus: 'claimable', isZeroFeeEligible: false});
+    expect(getTransferMarkupLamports()).toBeGreaterThan(0n);
+    await expect(submitTransparentTransfer(sol(1, A1))).rejects.toBeInstanceOf(SendFeeChangedError);
+    await expect(submitTransparentTransfer(spl(1, A1))).rejects.toMatchObject({code: 'E_SEND_FEE_CHANGED'});
+    expect(mockBlockhash).not.toHaveBeenCalled();
+    expect(mockSendRaw).not.toHaveBeenCalled();
+    expect(mockSecrets.every(allZero)).toBe(true);
+  });
+
+  it('the other direction: shown > 0, charged now 0 → refused as well (the shown total would be wrong)', async () => {
+    await expect(submitTransparentTransfer({...sol(1, A1), expectedMarkupLamports: 20_000n})).rejects.toMatchObject({code: 'E_SEND_FEE_CHANGED'});
+    expect(mockSendRaw).not.toHaveBeenCalled();
+  });
+
+  it('positive control: the shown fee is the live one → signed and sent', async () => {
+    usePresaleStore.setState({tgeStatus: 'claimable', isZeroFeeEligible: false});
+    await expect(submitTransparentTransfer({...sol(1, A1), expectedMarkupLamports: getTransferMarkupLamports()})).resolves.toEqual({signature: 'SIG', lastValidBlockHeight: 1});
+    expect(mockSendRaw).toHaveBeenCalledTimes(1);
+  });
 });

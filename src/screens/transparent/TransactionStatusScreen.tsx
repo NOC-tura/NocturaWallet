@@ -15,24 +15,26 @@ import {getExplorerUrl} from '../../utils/explorerUrl';
 import {CHAIN} from '../../constants/chain';
 import {formatAddress} from '../../utils/formatAddress';
 import {ERROR_CODES} from '../../constants/errors';
-import {parseTokenAmount, formatTokenAmount} from '../../utils/parseTokenAmount';
+import {parseTokenAmount} from '../../utils/parseTokenAmount';
 import type {TransferIntent} from '../../types/transfer';
 import {CancelledError} from '../../modules/solana/landedSignature';
 import {sendSchemeError} from '../../copy/accounts';
 import {queryClient} from '../../app/queryClient';
 import {recordConfirmedSendLinks} from '../../modules/accounts/linkQueue';
 import {parseA0Scheme} from '../../modules/shielded/a0/accountRegistry';
+import {getTransferMarkupLamports} from '../../modules/solana/transactionBuilder';
+import {SendFeeChangedError, sendFeeFor, type SendFee} from '../../modules/solana/sendFee';
+import {FEE_ROW_MARKUP, FEE_ROW_RENT, solAmount} from '../../copy/sendFee';
 
 // ── In-file constants ─────────────────────────────────────────────────────────
-const BASE_FEE_LAMPORTS = 5_000n;
 const SOL_DECIMALS = 9;
 const MAX_ATTEMPTS = 3;
 
 /**
  * Review m1: refusals made before anything is signed that a Retry would only repeat (the same scheme,
- * the same key) — #21 offers Done, not Retry, for these.
+ * the same key, the same carried fee) — #21 offers Done, not Retry, for these.
  */
-const NOT_RETRYABLE_CODES: readonly string[] = ['E_SEND_SCHEME', 'E_SEND_SIGNER_MISMATCH'];
+const NOT_RETRYABLE_CODES: readonly string[] = ['E_SEND_SCHEME', 'E_SEND_SIGNER_MISMATCH', 'E_SEND_FEE', 'E_SEND_FEE_CHANGED'];
 
 /** M1d (re-review n1): keyed on the error's `code`, never on its message text. */
 function isNotRetryable(e: unknown): boolean {
@@ -50,9 +52,6 @@ let submitTransparentTransfer:
 let getConnection:
   | typeof import('../../modules/solana/connection').getConnection
   | null = null;
-let estimatePriorityFee:
-  | typeof import('../../modules/solana/priorityFee').estimatePriorityFee
-  | null = null;
 let findLandedSignature:
   | typeof import('../../modules/solana/landedSignature').findLandedSignature
   | null = null;
@@ -62,8 +61,6 @@ try {
   submitTransparentTransfer = require('../../modules/solana/sendTransaction').submitTransparentTransfer;
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   getConnection = require('../../modules/solana/connection').getConnection;
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  estimatePriorityFee = require('../../modules/solana/priorityFee').estimatePriorityFee;
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   findLandedSignature = require('../../modules/solana/landedSignature').findLandedSignature;
 } catch {
@@ -107,7 +104,7 @@ export function TransactionStatusScreen({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [notRetryable, setNotRetryable] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
-  const [priorityFeeUsed, setPriorityFeeUsed] = useState(0);
+  const [landedFailed, setLandedFailed] = useState(false);
 
   // Keep a ref to the latest signature for use inside the async poll closure
   const signatureRef = useRef<string | null>(null);
@@ -178,6 +175,24 @@ export function TransactionStatusScreen({
         return;
       }
 
+      // send-fee-truth (owner 2026-11-28): the price, the Noctura fee and the rent are the ones #12 read and
+      // every screen showed. They are checked once, before the keychain is asked; every attempt below — the
+      // first, each resubmit, a Retry — signs with them. Nothing here estimates. A Noctura fee that is no
+      // longer the one shown stops the send (the signer checks it again at the build).
+      let expectedMarkupLamports: bigint;
+      try {
+        expectedMarkupLamports = sendFeeFor(intent).markupLamports;
+        if (getTransferMarkupLamports() !== expectedMarkupLamports) {
+          throw new SendFeeChangedError();
+        }
+      } catch (e) {
+        setNotRetryable(true);
+        setErrorMessage(e instanceof Error ? e.message : 'Transaction failed');
+        setStage('failed');
+        return;
+      }
+      const carriedPrice = intent.priorityFeeMicroLamports;
+
       // Import PublicKey lazily inline to avoid top-level crash in test env
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const {PublicKey} = require('@solana/web3.js') as typeof import('@solana/web3.js');
@@ -191,6 +206,7 @@ export function TransactionStatusScreen({
               priorityFee,
               scheme,
               expectedSigner: intent.from.address,
+              expectedMarkupLamports,
             }
           : {
               kind: 'spl' as const,
@@ -202,6 +218,7 @@ export function TransactionStatusScreen({
               priorityFee,
               scheme,
               expectedSigner: intent.from.address,
+              expectedMarkupLamports,
             };
 
       const attemptSubmit = async (): Promise<SubmitOutcome> => {
@@ -215,11 +232,6 @@ export function TransactionStatusScreen({
           return {kind: 'alreadyLanded', signature: landed.signature, slot: landed.slot};
         }
 
-        const fee = estimatePriorityFee
-          ? await estimatePriorityFee(getConnection!(), intent.priorityLevel)
-          : 0;
-        setPriorityFeeUsed(fee);
-
         // Re-check cancellation immediately before broadcasting. The effect
         // cleanup sets `cancelled`, but an await already in progress would
         // otherwise still reach sendRawTransaction and move real funds.
@@ -227,7 +239,7 @@ export function TransactionStatusScreen({
 
         submitInFlight.current = true;
         try {
-          const sent = await submitTransparentTransfer!(buildParams(fee));
+          const sent = await submitTransparentTransfer!(buildParams(carriedPrice));
           issuedSignatures.current.push(sent.signature);
           return {kind: 'broadcast', ...sent};
         } finally {
@@ -278,6 +290,7 @@ export function TransactionStatusScreen({
           // A landed-but-failed tx has BOTH confirmationStatus AND err — check
           // err FIRST so an on-chain failure is never reported as success.
           if (r?.value?.err) {
+            setLandedFailed(true);
             setErrorMessage(mapErr(r.value.err));
             setStage('failed');
             return;
@@ -362,11 +375,21 @@ export function TransactionStatusScreen({
       ? `${signature.slice(0, 8)}...${signature.slice(-8)}`
       : (signature ?? '');
 
-  // Dynamic fee display: base fee + compute budget cost using actual CU limit
-  const CU_LIMIT =
-    intent.tokenMint === 'native' ? 1_000 : intent.createAta ? 65_000 : 40_000;
-  const computeFeeLamports = BigInt(Math.ceil((priorityFeeUsed * CU_LIMIT) / 1_000_000));
-  const feePaid = `${formatTokenAmount(BASE_FEE_LAMPORTS + computeFeeLamports, SOL_DECIMALS)} SOL`;
+  // send-fee-truth D8/D9: every attempt this screen issues carries the same price and limit, so the fee of
+  // whichever signature landed — also an adopted earlier one — is this figure.
+  let fee: SendFee | null = null;
+  try {
+    fee = sendFeeFor(intent);
+  } catch {
+    fee = null;
+  }
+  // confirmed → what was paid; landed but failed → the network fee was charged, the rent and the Noctura
+  // fee were not; in flight → what it will take; failed without landing (expired) → nothing was charged
+  // R3: an earlier attempt that landed and failed keeps its "Fee paid" through a later Retry, unless that Retry confirms
+  const landedFailedShown = landedFailed && stage !== 'success';
+  const feeCharged = stage === 'success' || landedFailedShown;
+  const showFeeRows = fee !== null && (stage !== 'failed' || landedFailed);
+  const showExtraRows = showFeeRows && !landedFailedShown;
 
   // ── Per-stage copy ─────────────────────────────────────────────────────────
   const COPY: Record<Stage, {label: string; sub: string; warn?: boolean}> = {
@@ -448,7 +471,15 @@ export function TransactionStatusScreen({
           <View className="w-full bg-bg-surface-1 rounded-lg px-5 mt-3">
             <MetaRow label="Tx hash" value={truncatedSig} mono onCopy={handleCopySig} />
             <MetaRow label="Slot" value={slot != null ? String(slot) : '—'} mono />
-            <MetaRow label="Fee paid" value={feePaid} />
+            {fee !== null && showFeeRows ? (
+              <MetaRow label={feeCharged ? 'Fee paid' : 'Network fee'} value={solAmount(fee.networkLamports)} testID="tx-status-fee" />
+            ) : null}
+            {fee !== null && showExtraRows && fee.rentLamports > 0n ? (
+              <MetaRow label={FEE_ROW_RENT} value={solAmount(fee.rentLamports)} testID="tx-status-rent" wide />
+            ) : null}
+            {fee !== null && showExtraRows && fee.markupLamports > 0n ? (
+              <MetaRow label={FEE_ROW_MARKUP} value={solAmount(fee.markupLamports)} testID="tx-status-markup" wide />
+            ) : null}
           </View>
         ) : null}
 
@@ -562,15 +593,16 @@ function StatusRing({stage}: {stage: Stage}) {
 }
 
 // ── MetaRow sub-component ─────────────────────────────────────────────────────
-function MetaRow({label, value, mono, onCopy}: {label: string; value: string; mono?: boolean; onCopy?: () => void}) {
+function MetaRow({label, value, mono, onCopy, testID, wide}: {label: string; value: string; mono?: boolean; onCopy?: () => void; testID?: string; wide?: boolean}) {
   return (
     <View className="flex-row items-center gap-3 py-3 border-t border-bg-surface-3">
-      <Text variant="overline" className="text-fg-tertiary w-[76px]">
+      <Text variant="overline" className={cn('text-fg-tertiary', !wide && 'w-[76px]')} testID={testID ? `${testID}-label` : undefined}>
         {label}
       </Text>
       <Text
         variant="body-sm"
-        className={cn('flex-1 text-fg-primary', mono && 'font-geist-mono text-fg-secondary')}
+        className={cn('flex-1 text-fg-primary', mono && 'font-geist-mono text-fg-secondary', wide && 'text-right')}
+        testID={testID}
         numberOfLines={1}>
         {value}
       </Text>

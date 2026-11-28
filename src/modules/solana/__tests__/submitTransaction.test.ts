@@ -24,6 +24,7 @@ describe('submitTransparentTransfer', () => {
       recipient: new PublicKey('HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk'),
       lamports: 1_000n,
       priorityFee: 0,
+      expectedMarkupLamports: 0n,
       scheme: {kind: 'cli'},
       expectedSigner: 'EHqmfkN89RJ7Y33CXM6uCzhVeuywHoJXZZLszBHHZy7o', // M1d: the cli key of "abandon … about" (the vector file) — the signer check needs the account's address
     });
