@@ -56,10 +56,11 @@ function percentile(sortedAsc: number[], p: number): number {
 }
 
 /** The RPC is untrusted: non-finite and negative samples are discarded before any percentile. */
-function sortedSamples(recent: {prioritizationFee: number}[]): number[] {
+function sortedSamples(recent: {prioritizationFee: number}[], wholeOnly = false): number[] {
   return recent
     .map(r => r.prioritizationFee)
-    .filter(f => Number.isFinite(f) && f >= 0)
+    // wholeOnly (the three-tier read): a fractional sample would pass the clamp and then be refused by sendFeeFor
+    .filter(f => (wholeOnly ? Number.isSafeInteger(f) : Number.isFinite(f)) && f >= 0)
     .sort((a, b) => a - b);
 }
 
@@ -93,7 +94,7 @@ export async function estimatePriorityFee(reader: FeeReader, level: PriorityLeve
  */
 export async function estimatePriorityFees(reader: FeeReader): Promise<Record<PriorityLevel, number>> {
   try {
-    const sorted = sortedSamples(await reader.getRecentPrioritizationFees());
+    const sorted = sortedSamples(await reader.getRecentPrioritizationFees(), true);
     return {normal: priceFor(sorted, 'normal'), fast: priceFor(sorted, 'fast'), urgent: priceFor(sorted, 'urgent')};
   } catch (e) {
     if (e instanceof RpcForbidden) throw e;

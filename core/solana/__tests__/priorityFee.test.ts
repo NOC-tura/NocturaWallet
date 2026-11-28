@@ -42,6 +42,15 @@ describe('estimatePriorityFees — one read, three tiers', () => {
     expect(await estimatePriorityFees(reader([Number.MAX_SAFE_INTEGER, Number.NaN, -5]))).toEqual(CEILING);
   });
 
+  it('a fractional sample is discarded, never a price: the tiers stay whole numbers (sendFeeFor refuses a fraction)', async () => {
+    // 4 samples; the fraction would be the 50th/75th/90th percentile pick if kept
+    const prices = await estimatePriorityFees(reader([1_000_000.5, 1_000_000.5, 1_000_000.5, 1_000_000.5]));
+    expect(prices).toEqual(FLOOR);
+    const mixed = await estimatePriorityFees(reader([2_000_000, 2_000_000.5, 2_000_000, 2_000_000]));
+    expect(Object.values(mixed).every(Number.isSafeInteger)).toBe(true);
+    expect(mixed).toEqual({normal: 2_000_000, fast: 2_000_000, urgent: 2_000_000});
+  });
+
   it('an ordinary failure gives the floors', async () => {
     expect(await estimatePriorityFees({getRecentPrioritizationFees: async () => Promise.reject(new Error('timeout'))})).toEqual({normal: 50_000, fast: 150_000, urgent: 500_000});
   });
