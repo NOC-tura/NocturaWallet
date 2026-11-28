@@ -77,6 +77,48 @@ it('a failed price read: error; retry reads again and says loading while it runs
   await waitFor(() => expect(result.current.quote.status).toBe('ready'));
 });
 
+it('M6: a second retry tap while the first is still reading does not start another read', async () => {
+  mockEstimate.mockRejectedValueOnce(new Error('403'));
+  const {result} = renderHook(() => useSendFeeQuote('native', null), {wrapper});
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'error'}));
+  mockEstimate.mockImplementationOnce(() => new Promise(() => undefined));
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'}));
+  act(() => result.current.retry());
+  expect(mockEstimate).toHaveBeenCalledTimes(2); // the first read + the one retry
+  expect(mockRent).toHaveBeenCalledTimes(2); // the rent was read once (its two calls), never again
+});
+
+// review I1: after a GOOD read, a failed re-read leaves the query in 'error' WITH data; its retry must still say loading
+it('M3 after data: a re-read of the prices that failed, then retried, says loading while it runs (not error)', async () => {
+  const {result} = renderHook(() => useSendFeeQuote('native', null), {wrapper});
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+  mockEstimate.mockRejectedValueOnce(new Error('403'));
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'error'}));
+  let release: (v: typeof PRICES) => void = () => undefined;
+  mockEstimate.mockImplementationOnce(() => new Promise(r => (release = r)));
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'}));
+  await act(async () => release(PRICES));
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+});
+
+it('M3 after data: a re-read of the rent that failed, then retried, says loading while it runs (not error)', async () => {
+  const {result} = renderHook(() => useSendFeeQuote('native', null), {wrapper});
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+  mockRent.mockRejectedValue(new Error('rpc'));
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'error'}));
+  let release: (v: number) => void = () => undefined;
+  mockRent.mockImplementation((n: number) => (n === 0 ? new Promise<number>(r => (release = r)) : chainRent(n)));
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'}));
+  mockRent.mockImplementation(chainRent);
+  await act(async () => release(RENT.account));
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+});
+
 it('a failed account read: error (never a guessed createAta); retry re-reads the account only', async () => {
   mockResolveCreateAta.mockRejectedValueOnce(new Error('rpc'));
   const {result} = renderHook(() => useSendFeeQuote(NOC, RECIPIENT), {wrapper});

@@ -466,6 +466,18 @@ describe('M1d — the linking warning and its second tap (spec §4.4)', () => {
     expect(onReview.mock.calls[0]![0]).toMatchObject({recipient: MAIN, from: {address: A3}});
   });
 
+  // send-fee-truth review I2 (f): MAX follows the speed, and a changed amount needs its own second tap
+  it('D12 + review r1 m5: acknowledged, then a speed change moves the MAX amount — the acknowledgement resets', () => {
+    const {r, onReview} = setup(MAIN);
+    fireEvent.press(r.getByTestId('max-button'));
+    tap(r);
+    expect(r.getByText('Tap again to send anyway')).toBeTruthy();
+    fireEvent.press(r.getByTestId('send-chip-urgent')); // the follower recomputes the amount
+    expect(r.queryByText('Tap again to send anyway')).toBeNull();
+    tap(r);
+    expect(onReview).not.toHaveBeenCalled(); // this tap only acknowledges again
+  });
+
   // post-M1d P3 (owner): the limit this row used to pin is closed — the intent now names the accounts to tag
   it('post-M1d §4: exit → main, second tap → the intent carries linksAccounts = [the exit]; never the main account', () => {
     const {r, onReview} = setup(MAIN);
@@ -782,7 +794,7 @@ describe('send-fee-truth — #12 shows what will be signed and refuses what the 
 
   it('D13: a token send whose fees would leave the SOL balance under the minimum is refused', () => {
     mockSendPublic.current = withNoc('1000000');
-    mockQuote.current = {...READY_QUOTE, createAta: true}; // total 8 250 + 1 488 440 → leaves... short
+    mockQuote.current = {...READY_QUOTE, createAta: true}; // 8 250 + 1 488 440 = 1 496 690 > 1 000 000: short
     const r = render(<SendScreen onReview={jest.fn()} initialMint={NOC} />);
     fillSol(r, '1');
     expect(text(r, 'send-fee-short')).toBe('Not enough SOL for the fees — short by 0.00049669 SOL'); // 1 496 690 − 1 000 000
@@ -871,5 +883,68 @@ describe('send-fee-truth — #12 shows what will be signed and refuses what the 
     expect(mockQuoteRetry).toHaveBeenCalledTimes(1);
     fillSol(r, '0.001');
     expect(disabled(r)).toBe(true);
+  });
+
+  // ── review I2 ──────────────────────────────────────────────────────────────────────────────
+  it('I2 (i): the SOL "short by" figure is amount + the exact total − balance', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fillSol(r, '0.999995'); // leaves 5 000; total 5 050 → 50 lamports short
+    expect(r.getByText('0.00000005 SOL')).toBeTruthy();
+  });
+
+  it('I2 (a): a token change ends MAX — back on SOL the amount stays empty', () => {
+    mockSendPublic.current = withNoc('1000000000');
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fireEvent.press(r.getByTestId('max-button'));
+    expect(r.getByTestId('amount-input').props.value).toBe('0.99999495');
+    fireEvent.press(r.getByTestId('token-picker'));
+    fireEvent.press(r.getByLabelText('Select NOC'));
+    fireEvent.press(r.getByTestId('token-picker'));
+    fireEvent.press(r.getByLabelText('Select SOL'));
+    expect(r.getByTestId('amount-input').props.value).toBe('');
+  });
+
+  it('I2 (b): a Pay-URI amount ends MAX — the follower does not overwrite it', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fireEvent.press(r.getByTestId('max-button'));
+    fireEvent.changeText(r.getByTestId('recipient-input'), `solana:${FOREIGN}?amount=0.5`);
+    fireEvent(r.getByTestId('recipient-input'), 'blur');
+    expect(r.getByTestId('amount-input').props.value).toBe('0.5');
+  });
+
+  it('I2 (c): with the fee unknown the SOL MAX button is disabled (not merely inert)', () => {
+    mockQuote.current = {status: 'loading'};
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    expect(r.getByTestId('max-button').props.accessibilityState?.disabled).toBe(true);
+    mockQuote.current = READY_QUOTE;
+    r.rerender(<SendScreen onReview={jest.fn()} />);
+    expect(r.getByTestId('max-button').props.accessibilityState?.disabled).toBe(false);
+  });
+
+  it('I2 (h): a token amount above the token balance is "Insufficient balance" only — no SOL-fee line', () => {
+    mockSendPublic.current = withNoc('5000'); // 5 000 lamports: short of the 7 000 fee too
+    const r = render(<SendScreen onReview={jest.fn()} initialMint={NOC} />);
+    fillSol(r, '10'); // 5 NOC held
+    expect(r.getByText(/Insufficient balance/)).toBeTruthy();
+    expect(r.queryByTestId('send-fee-short')).toBeNull();
+    expect(disabled(r)).toBe(true);
+  });
+
+  it('D12: after MAX a markup that arrives later moves the amount (the follower, not a second MAX)', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fireEvent.press(r.getByTestId('max-button'));
+    expect(r.getByTestId('amount-input').props.value).toBe('0.99999495');
+    mockMarkup.current = 20_000n;
+    r.rerender(<SendScreen onReview={jest.fn()} />);
+    expect(r.getByTestId('amount-input').props.value).toBe('0.99997495');
+  });
+
+  it('M4: a speed whose fee is unknown is announced by name only, never "network fee —"', () => {
+    mockQuote.current = {status: 'loading'};
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    expect(r.getByTestId('send-chip-normal').props.accessibilityLabel).toBe('Normal');
+    mockQuote.current = READY_QUOTE;
+    r.rerender(<SendScreen onReview={jest.fn()} />);
+    expect(r.getByTestId('send-chip-normal').props.accessibilityLabel).toBe('Normal, network fee 0.00000505 SOL');
   });
 });

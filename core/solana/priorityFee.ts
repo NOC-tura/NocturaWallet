@@ -55,11 +55,14 @@ function percentile(sortedAsc: number[], p: number): number {
   return sortedAsc[idx]!;
 }
 
-/** The RPC is untrusted: non-finite and negative samples are discarded before any percentile. */
+/**
+ * The RPC is untrusted: non-finite and negative samples are discarded before any percentile.
+ * wholeOnly (the three-tier read) also discards non-integers and anything above 2^53 − 1 (such a sample is
+ * dropped, not clamped to the ceiling). Remove the flag when estimatePriorityFee (singular) is retired.
+ */
 function sortedSamples(recent: {prioritizationFee: number}[], wholeOnly = false): number[] {
   return recent
     .map(r => r.prioritizationFee)
-    // wholeOnly (the three-tier read): a fractional sample would pass the clamp and then be refused by sendFeeFor
     .filter(f => (wholeOnly ? Number.isSafeInteger(f) : Number.isFinite(f)) && f >= 0)
     .sort((a, b) => a - b);
 }
@@ -90,7 +93,8 @@ export async function estimatePriorityFee(reader: FeeReader, level: PriorityLeve
 
 /**
  * All three tiers from ONE read, so the tiers a screen shows side by side come from the same
- * samples. Same rule, floor, ceiling and failure behaviour as estimatePriorityFee.
+ * samples. Same percentiles, floor, ceiling and failure behaviour as estimatePriorityFee, but it keeps only
+ * whole-number samples (a fraction would pass the clamp and then be refused by sendFeeFor).
  */
 export async function estimatePriorityFees(reader: FeeReader): Promise<Record<PriorityLevel, number>> {
   try {

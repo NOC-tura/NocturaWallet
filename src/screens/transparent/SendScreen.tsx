@@ -851,7 +851,7 @@ function PriorityChip({level, label, fee, active, onPress}: PriorityChipProps) {
       onPress={onPress}
       accessibilityRole="radio"
       accessibilityState={{selected: active}}
-      accessibilityLabel={`${label}, network fee ${fee}`}
+      accessibilityLabel={fee === VALUE_UNKNOWN ? label : `${label}, network fee ${fee}`}
       testID={`send-chip-${level}`}
       className={cn(
         'flex-1 rounded-md p-3 border items-center gap-1',

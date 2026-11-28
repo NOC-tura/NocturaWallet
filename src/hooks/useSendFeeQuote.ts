@@ -79,12 +79,14 @@ export function useSendFeeQuote(tokenMint: string, recipient: string | null): {q
   const refetchRent = rent.refetch;
   const refetchAccount = account.refetch;
   const retry = useCallback(() => {
+    // a read is already running (a retry in flight): a second tap must not cancel and restart it
+    if (prices.isFetching || rent.isFetching || account.isFetching) return;
     // nothing failed and the screen still asks: it found a value unusable — read the prices and the rent again
     const all = !pricesFailed && !rentFailed && !accountFailed;
     if (pricesFailed || all) refetchPrices().catch(() => undefined);
     if (rentFailed || all) refetchRent().catch(() => undefined);
     if (accountFailed) refetchAccount().catch(() => undefined);
-  }, [pricesFailed, rentFailed, accountFailed, refetchPrices, refetchRent, refetchAccount]);
+  }, [pricesFailed, rentFailed, accountFailed, refetchPrices, refetchRent, refetchAccount, prices.isFetching, rent.isFetching, account.isFetching]);
 
   let quote: SendFeeQuote;
   if (pricesFailed || rentFailed || accountFailed) {
