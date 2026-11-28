@@ -98,6 +98,7 @@ const intent = {
   decimals: 9,
   priorityLevel: 'normal' as const,
   createAta: false,
+  priorityFeeMicroLamports: 50_000, markupLamports: '0', tokenAccountRentLamports: '1488440',
   from: {scheme: 'slip10:0', address: 'So11111111111111111111111111111111111111112', label: 'Account 1', isMain: true}, // M1d: #21 signs from the intent's source (was loadTransparentScheme())
   sourceBalances: {solBalance: '1000000000', tokenBalances: {}}, // M1d: part of the intent (unused by #21)
   linksAccounts: [], // post-M1d §4: no own-account link in this Send

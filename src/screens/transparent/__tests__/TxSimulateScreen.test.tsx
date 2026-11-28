@@ -97,6 +97,7 @@ const intent = {
   decimals: 9,
   priorityLevel: 'normal' as const,
   createAta: false,
+  priorityFeeMicroLamports: 50_000, markupLamports: '0', tokenAccountRentLamports: '1488440',
   from: {scheme: 'slip10:0', address: 'GabcDEFGHIJKLMNOPQRSTUVWXYZ1234567890ABCDEF', label: 'Account 1', isMain: true}, // M1d: the sender is the intent's source (was the walletStore mock's publicKey)
   sourceBalances: {solBalance: '1000000000', tokenBalances: {}}, // M1d: "After" from the source's balances (was the walletStore mock's)
   linksAccounts: [], // post-M1d §4: no own-account link in this Send

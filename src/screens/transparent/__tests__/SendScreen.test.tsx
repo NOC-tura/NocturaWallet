@@ -56,6 +56,21 @@ jest.mock('../../../hooks/useAccountPublicData', () => ({
   useAccountPublicData: () => ({data: mockSendPublic.current, refetch: mockSendRefetch}),
 }));
 
+// send-fee-truth: #12's one read — ready at the floors with the chain's rent minimums unless a test says otherwise
+const READY_QUOTE = {status: 'ready', prices: {normal: 50_000, fast: 150_000, urgent: 500_000}, rent: {account: 650_240, tokenAccount: 1_488_440}, createAta: false};
+const mockQuote: {current: unknown} = {current: READY_QUOTE};
+const mockQuoteRetry = jest.fn();
+const mockQuoteArgs = jest.fn((_mint: string, _recipient: string | null) => undefined);
+jest.mock('../../../hooks/useSendFeeQuote', () => ({
+  useSendFeeQuote: (mint: string, recipient: string | null) => {
+    mockQuoteArgs(mint, recipient);
+    return {quote: mockQuote.current, retry: mockQuoteRetry};
+  },
+}));
+// the Noctura fee #12 shows and hands on (the hook's own test covers the store subscription)
+const mockMarkup = {current: 0n};
+jest.mock('../../../hooks/useTransferMarkupLamports', () => ({useTransferMarkupLamports: () => mockMarkup.current}));
+
 /**
  * Rewritten 2026-08-09. The previous suite was `describe.skip`'d against
  * Phase-2 chrome (placeholder-based queries, a "Review" CTA, token pills) that
@@ -640,5 +655,221 @@ describe('M1d — the linking warning and its second tap (spec §4.4)', () => {
     expect(r.queryByTestId('send-link-warning')).toBeNull();
     tap(r);
     expect(onReview).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('send-fee-truth — #12 shows what will be signed and refuses what the network would (owner 2026-11-28)', () => {
+  const FOREIGN = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk';
+  const NOC = 'B61SyRxF2b8JwSLZHgEUF6rtn6NUikkrK1EMEgP6nhXW';
+  const text = (r: ReturnType<typeof render>, id: string): string => {
+    const children: unknown = r.getByTestId(id).props.children;
+    return Array.isArray(children) ? children.join('') : String(children);
+  };
+  const disabled = (r: ReturnType<typeof render>): boolean => r.getByTestId('review-button').props.accessibilityState?.disabled === true;
+  const fillSol = (r: ReturnType<typeof render>, amount: string) => {
+    fireEvent.changeText(r.getByTestId('recipient-input'), FOREIGN);
+    fireEvent.changeText(r.getByTestId('amount-input'), amount);
+  };
+  const withNoc = (sol: string) => ({...READY_1_SOL, solBalance: sol, tokenBalances: {[NOC]: '5000000000'}});
+  beforeEach(() => {
+    mockSendSelected.current = MAIN_SRC;
+    mockSendList.current = null;
+    mockSendPublic.current = READY_1_SOL;
+    mockQuote.current = READY_QUOTE;
+    mockMarkup.current = 0n;
+    mockQuoteRetry.mockClear();
+    mockQuoteArgs.mockClear();
+  });
+
+  it('SOL: each chip is the speed\'s name and its whole network fee — no ETA, no "+", no table', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    expect(text(r, 'send-chip-fee-normal')).toBe('0.00000505 SOL');
+    expect(text(r, 'send-chip-fee-fast')).toBe('0.00000515 SOL');
+    expect(text(r, 'send-chip-fee-urgent')).toBe('0.0000055 SOL');
+    expect(text(r, 'send-fee-network')).toBe('0.00000505 SOL');
+    expect(r.getByText('Speed · network fee')).toBeTruthy();
+    expect(r.queryByText(/~\d+ s|\+0\.000015 SOL|\+0\.00005 SOL|base fee|included/)).toBeNull();
+  });
+
+  it('a congested read (fast = 1 000 000) moves the Fast chip and, once selected, the row', () => {
+    mockQuote.current = {...READY_QUOTE, prices: {normal: 50_000, fast: 1_000_000, urgent: 5_000_000}};
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    expect(text(r, 'send-chip-fee-fast')).toBe('0.000006 SOL');
+    fireEvent.press(r.getByTestId('send-chip-fast'));
+    expect(text(r, 'send-fee-network')).toBe('0.000006 SOL');
+  });
+
+  it('the intent carries the selected speed\'s price, the markup shown and the rent read — the numbers #21 signs with', () => {
+    mockMarkup.current = 20_000n;
+    const onReview = jest.fn();
+    const r = render(<SendScreen onReview={onReview} />);
+    fillSol(r, '0.001');
+    fireEvent.press(r.getByTestId('send-chip-urgent'));
+    fireEvent.press(r.getByTestId('review-button'));
+    expect(onReview).toHaveBeenCalledWith(expect.objectContaining({priorityLevel: 'urgent', priorityFeeMicroLamports: 500_000, markupLamports: '20000', tokenAccountRentLamports: '1488440', createAta: false}));
+  });
+
+  it('D10: a markup is its own row, part of MAX, and follows the hook (never frozen at first render)', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    expect(r.queryByTestId('send-fee-markup')).toBeNull(); // 0: no zero-value line
+    mockMarkup.current = 20_000n;
+    r.rerender(<SendScreen onReview={jest.fn()} />);
+    expect(text(r, 'send-fee-markup')).toBe('0.00002 SOL');
+    expect(text(r, 'send-fee-network')).toBe('0.00000505 SOL');
+    fireEvent.press(r.getByTestId('max-button'));
+    expect(r.getByTestId('amount-input').props.value).toBe('0.99997495'); // 1 SOL − 5 050 − 20 000
+  });
+
+  it('D12: SOL MAX leaves exactly the real total, and FOLLOWS the speed — Instant, then Normal', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fireEvent.press(r.getByTestId('send-chip-urgent'));
+    fireEvent.press(r.getByTestId('max-button'));
+    expect(r.getByTestId('amount-input').props.value).toBe('0.9999945'); // − 5 500
+    fireEvent.press(r.getByTestId('send-chip-normal'));
+    expect(r.getByTestId('amount-input').props.value).toBe('0.99999495'); // − 5 050: nothing is left behind
+    fireEvent.changeText(r.getByTestId('recipient-input'), FOREIGN);
+    expect(disabled(r)).toBe(false);
+  });
+
+  it('D12 control: a hand-typed amount does not follow the speed, also after an earlier MAX', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fireEvent.press(r.getByTestId('max-button'));
+    fireEvent.changeText(r.getByTestId('amount-input'), '0.5');
+    fireEvent.press(r.getByTestId('send-chip-urgent'));
+    expect(r.getByTestId('amount-input').props.value).toBe('0.5');
+  });
+
+  it('SOL: an amount that leaves less than the real fee is short (the old table allowed it)', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fillSol(r, '0.999995'); // leaves 5 000: the base fee alone, 50 short
+    expect(disabled(r)).toBe(true);
+    expect(r.getByText(/short by/)).toBeTruthy();
+  });
+
+  it('D13: a SOL amount that would leave 450 lamports is refused, with the explanation and the chain\'s minimum', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fillSol(r, '0.9999945'); // 1 SOL − 5 050 − 999 994 500 = 450
+    expect(disabled(r)).toBe(true);
+    expect(text(r, 'send-below-minimum')).toBe('This would leave 0.00000045 SOL on the account. An account must hold at least 0.00065024 SOL or nothing — send everything (MAX) or leave at least 0.00065024 SOL.');
+  });
+
+  it('D13 boundaries: leaving exactly the minimum is allowed; one lamport less is refused; leaving 0 is allowed', () => {
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fillSol(r, '0.99934471'); // leaves 650 240
+    expect(disabled(r)).toBe(false);
+    expect(r.queryByTestId('send-below-minimum')).toBeNull();
+    fireEvent.changeText(r.getByTestId('amount-input'), '0.999344711'); // leaves 650 239
+    expect(disabled(r)).toBe(true);
+    fireEvent.changeText(r.getByTestId('amount-input'), '0.99999495'); // leaves 0
+    expect(disabled(r)).toBe(false);
+  });
+
+  it('D13: an account already under the minimum may keep spending (the network allows it)', () => {
+    mockSendPublic.current = {...READY_1_SOL, solBalance: '500000'};
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fillSol(r, '0.0001'); // leaves 394 950 — below 650 240, but so was the balance
+    expect(r.queryByTestId('send-below-minimum')).toBeNull();
+    expect(disabled(r)).toBe(false);
+  });
+
+  it('M7: a token send without SOL for the fee is refused on #12 with the shortfall', () => {
+    mockSendPublic.current = withNoc('5000');
+    const r = render(<SendScreen onReview={jest.fn()} initialMint={NOC} />);
+    fillSol(r, '1');
+    expect(text(r, 'send-fee-short')).toBe('Not enough SOL for the fees — short by 0.000002 SOL'); // 7 000 − 5 000
+    expect(disabled(r)).toBe(true);
+  });
+
+  it('D13: a token send whose fees would leave the SOL balance under the minimum is refused', () => {
+    mockSendPublic.current = withNoc('1000000');
+    mockQuote.current = {...READY_QUOTE, createAta: true}; // total 8 250 + 1 488 440 → leaves... short
+    const r = render(<SendScreen onReview={jest.fn()} initialMint={NOC} />);
+    fillSol(r, '1');
+    expect(text(r, 'send-fee-short')).toBe('Not enough SOL for the fees — short by 0.00049669 SOL'); // 1 496 690 − 1 000 000
+    mockSendPublic.current = withNoc('1600000'); // leaves 103 310
+    r.rerender(<SendScreen onReview={jest.fn()} initialMint={NOC} />);
+    expect(text(r, 'send-below-minimum')).toBe('After the fees this account would hold 0.00010331 SOL. An account must hold at least 0.00065024 SOL or nothing — add SOL before sending.');
+    expect(disabled(r)).toBe(true);
+  });
+
+  it('while reading: "Estimating…", chips "—", MAX does nothing, the CTA is disabled', () => {
+    mockQuote.current = {status: 'loading'};
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    expect(text(r, 'send-fee-network')).toBe('Estimating…');
+    expect(text(r, 'send-chip-fee-normal')).toBe('—');
+    fireEvent.press(r.getByTestId('max-button'));
+    expect(r.getByTestId('amount-input').props.value).toBe('');
+    fillSol(r, '0.001');
+    expect(disabled(r)).toBe(true);
+  });
+
+  it('the read failed: "—", "Fee unavailable · tap to retry" retries, the CTA is disabled', () => {
+    mockQuote.current = {status: 'error'};
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    expect(text(r, 'send-fee-network')).toBe('—');
+    fireEvent.press(r.getByTestId('send-fee-retry'));
+    expect(mockQuoteRetry).toHaveBeenCalledTimes(1);
+    fillSol(r, '0.001');
+    expect(disabled(r)).toBe(true);
+  });
+
+  it('Review Focus 1: a token and no recipient → "—" and the hint, never a figure', () => {
+    mockQuote.current = {status: 'needs-recipient', prices: READY_QUOTE.prices, rent: READY_QUOTE.rent};
+    mockSendPublic.current = withNoc('1000000000');
+    const r = render(<SendScreen onReview={jest.fn()} initialMint={NOC} />);
+    expect(text(r, 'send-fee-network')).toBe('—');
+    expect(text(r, 'send-chip-fee-normal')).toBe('—');
+    expect(text(r, 'send-fee-note')).toBe('Enter the recipient to see the fee');
+    expect(r.queryByTestId('send-fee-retry')).toBeNull();
+  });
+
+  it('M6: under a recipient error the hint is not shown (the error already says what is wrong)', () => {
+    mockQuote.current = {status: 'needs-recipient', prices: READY_QUOTE.prices, rent: READY_QUOTE.rent};
+    mockSendPublic.current = withNoc('1000000000');
+    const r = render(<SendScreen onReview={jest.fn()} initialMint={NOC} />);
+    fireEvent.changeText(r.getByTestId('recipient-input'), 'not-an-address');
+    fireEvent(r.getByTestId('recipient-input'), 'blur');
+    expect(r.queryByTestId('send-fee-note')).toBeNull();
+    expect(text(r, 'send-fee-network')).toBe('—');
+  });
+
+  it('Review Focus 2: the recipient account must be created → the 65 000-unit fee and the rent the chain reported; the intent says createAta', () => {
+    mockQuote.current = {...READY_QUOTE, createAta: true};
+    mockSendPublic.current = withNoc('1000000000');
+    const onReview = jest.fn();
+    const r = render(<SendScreen onReview={onReview} initialMint={NOC} />);
+    expect(text(r, 'send-fee-network')).toBe('0.00000825 SOL');
+    expect(text(r, 'send-fee-rent')).toBe('0.00148844 SOL');
+    fillSol(r, '1');
+    fireEvent.press(r.getByTestId('review-button'));
+    expect(onReview).toHaveBeenCalledWith(expect.objectContaining({createAta: true, priorityFeeMicroLamports: 50_000, tokenAccountRentLamports: '1488440'}));
+    expect(mockQuoteArgs).toHaveBeenLastCalledWith(NOC, FOREIGN);
+  });
+
+  it('R2: a SOL send goes through with the token-account rent unread (null) and carries "0" for it', () => {
+    mockQuote.current = {...READY_QUOTE, rent: {account: 650_240, tokenAccount: null}};
+    const onReview = jest.fn();
+    const r = render(<SendScreen onReview={onReview} />);
+    expect(text(r, 'send-fee-network')).toBe('0.00000505 SOL');
+    fillSol(r, '0.001');
+    fireEvent.press(r.getByTestId('review-button'));
+    expect(onReview).toHaveBeenCalledWith(expect.objectContaining({tokenMint: 'native', tokenAccountRentLamports: '0'}));
+  });
+
+  it('an existing token account: 0.000007 SOL (the 2026-11-28 on-chain figure) and no rent row', () => {
+    mockSendPublic.current = withNoc('1000000000');
+    const r = render(<SendScreen onReview={jest.fn()} initialMint={NOC} />);
+    expect(text(r, 'send-fee-network')).toBe('0.000007 SOL');
+    expect(r.queryByTestId('send-fee-rent')).toBeNull();
+  });
+
+  it('a price the estimator could not have produced is not shown, cannot be sent, and the retry re-reads', () => {
+    mockQuote.current = {...READY_QUOTE, prices: {normal: 0, fast: 150_000, urgent: 500_000}};
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    expect(text(r, 'send-fee-network')).toBe('—');
+    fireEvent.press(r.getByTestId('send-fee-retry'));
+    expect(mockQuoteRetry).toHaveBeenCalledTimes(1);
+    fillSol(r, '0.001');
+    expect(disabled(r)).toBe(true);
   });
 });

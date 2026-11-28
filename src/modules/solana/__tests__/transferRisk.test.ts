@@ -10,6 +10,7 @@ const base: TransferIntent = {
   decimals: 9,
   priorityLevel: 'normal',
   createAta: false,
+  priorityFeeMicroLamports: 50_000, markupLamports: '0', tokenAccountRentLamports: '1488440',
   from: {scheme: 'slip10:0', address: 'GabcDEF123456789xxxxxxxxxxxxxxxxxxxxxxQMr9', label: 'Account 1', isMain: true}, // M1d: the intent carries its source (unused by isHighValueTransfer)
   sourceBalances: {solBalance: '0', tokenBalances: {}}, // M1d: the source's balances travel too (the rows pass their own)
   linksAccounts: [], // post-M1d §4: no own-account link in this Send
