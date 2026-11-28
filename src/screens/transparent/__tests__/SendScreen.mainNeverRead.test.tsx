@@ -17,7 +17,6 @@ jest.mock('../../../modules/solana/simulation', () => ({simulateTransaction: jes
 jest.mock('../../../modules/solana/connection', () => ({getConnection: jest.fn(() => ({}))}));
 jest.mock('../../../modules/solana/transactionBuilder', () => ({
   buildTransferTx: jest.fn().mockResolvedValue({}),
-  getTransferMarkupLamports: jest.requireActual('../../../modules/solana/transactionBuilder').getTransferMarkupLamports,
 }));
 
 const MAIN = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk';

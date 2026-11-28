@@ -19,11 +19,6 @@ jest.mock('../../../modules/solana/connection', () => ({
 }));
 jest.mock('../../../modules/solana/transactionBuilder', () => ({
   buildTransferTx: jest.fn().mockResolvedValue({}),
-  // Real implementation: the MAX/insufficient math must use the same markup
-  // the builders charge, so stubbing it would test nothing.
-  getTransferMarkupLamports: jest.requireActual(
-    '../../../modules/solana/transactionBuilder',
-  ).getTransferMarkupLamports,
 }));
 
 // M1d (review m7): the walletStore mock is gone — #12 no longer reads it; its 1 SOL is READY_1_SOL below
