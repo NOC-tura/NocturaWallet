@@ -26,6 +26,9 @@ export function solAmount(lamports: bigint): string {
   return `${formatTokenAmount(lamports, SOL_DECIMALS)} SOL`;
 }
 
+/** #12, a SOL send whose amount exceeds the balance while the fee is unknown: any figure would understate the shortfall by the fee */
+export const SEND_SHORT_FEE_UNKNOWN = 'Insufficient balance — the fee is not known yet, so the amount still missing cannot be shown';
+
 /** #12, a token send whose SOL does not cover the network fee, the rent and the Noctura fee */
 export function feeShortLine(shortBy: bigint): string {
   return `Not enough SOL for the fees — short by ${solAmount(shortBy)}`;

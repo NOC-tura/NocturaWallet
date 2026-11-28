@@ -5,9 +5,10 @@ import {ArrowLeft} from 'lucide-react-native';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {Text, Button, Card} from '../../components/ui';
-import {formatTokenAmount} from '../../utils/parseTokenAmount';
 import {addressBook} from '../../modules/addressBook/addressBookModule';
-import {accountWithAddress} from '../../copy/accounts';
+import {accountWithAddress, VALUE_UNKNOWN} from '../../copy/accounts';
+import {sendFeeFor, type SendFee} from '../../modules/solana/sendFee';
+import {FEE_ROW_MARKUP, FEE_ROW_RENT, SEND_FEE_INVALID, TIER_LABEL, solAmount} from '../../copy/sendFee';
 import {shortAccountAddress} from '../../modules/accounts/accountList';
 import {awaitUserAuth} from '../../modules/session/pendingAuth';
 import type {RootStackParamList} from '../../types/navigation';
@@ -18,15 +19,6 @@ import {
   formatChecksumParts,
   TYPED_CONFIRM_SENTINEL,
 } from '../../modules/solana/transferRisk';
-
-// ── Fee constants (lamports) ──────────────────────────────────────────────────
-const BASE_FEE_LAMPORTS = 5_000n;
-const PRIORITY_FEE_LAMPORTS: Record<'normal' | 'fast' | 'urgent', bigint> = {
-  normal: 0n,
-  fast: 15_000n,
-  urgent: 50_000n,
-};
-const SOL_DECIMALS = 9;
 
 // ── Module-scope helpers ──────────────────────────────────────────────────────
 function safeBigInt(v: string | undefined): bigint {
@@ -71,28 +63,33 @@ export function TxConfirmScreen({intent, onBroadcast, onCancel}: TxConfirmScreen
     isFirstTimeRecipient = true;
   }
 
-  const priorityLamports = PRIORITY_FEE_LAMPORTS[intent.priorityLevel];
+  // send-fee-truth: the fee of the transaction #21 will sign — the carried price, markup and rent, #19's
+  // createAta. An unusable carried value is shown as unknown and Send stays disabled (D3).
+  let fee: SendFee | null = null;
+  try {
+    fee = sendFeeFor(intent);
+  } catch {
+    fee = null;
+  }
+  const networkFee = fee !== null ? solAmount(fee.networkLamports) : null;
 
-  const sendDisabled = sending || (highValue && typedConfirm !== TYPED_CONFIRM_SENTINEL);
+  const sendDisabled = sending || fee === null || (highValue && typedConfirm !== TYPED_CONFIRM_SENTINEL);
 
   const handleSend = useCallback(async () => {
     const now = Date.now();
     if (now - lastTapRef.current < 500) return;
     lastTapRef.current = now;
     if (sending) return;
+    if (networkFee === null) return;
     setSending(true);
 
-    const feeSOL = formatTokenAmount(
-      BASE_FEE_LAMPORTS + PRIORITY_FEE_LAMPORTS[intent.priorityLevel],
-      SOL_DECIMALS,
-    );
     // Navigate to UnlockSend BEFORE awaiting — modal must appear while we wait.
     const authPromise = awaitUserAuth();
     rootNav.navigate('UnlockSend', {
       amount: intent.amount,
       ticker: intent.tokenSymbol,
       recipient: intent.recipient,
-      networkFee: `${feeSOL} SOL`,
+      networkFee,
     });
     const approved = await authPromise;
     if (!approved) {
@@ -102,7 +99,7 @@ export function TxConfirmScreen({intent, onBroadcast, onCancel}: TxConfirmScreen
 
     // Auth approved — hand off to TransactionStatusScreen (#21) which owns broadcast.
     onBroadcast(intent);
-  }, [sending, intent, rootNav, onBroadcast]);
+  }, [sending, intent, rootNav, onBroadcast, networkFee]);
 
   return (
     <SafeAreaView edges={['top', 'left', 'right']} className="flex-1 bg-bg-base">
@@ -130,14 +127,14 @@ export function TxConfirmScreen({intent, onBroadcast, onCancel}: TxConfirmScreen
         {/* Detail rows */}
         <Card className="mb-4 gap-3">
           <DetailRow label="Network" value={CHAIN.label} />
-          <DetailRow
-            label="Fee"
-            value={`${formatTokenAmount(BASE_FEE_LAMPORTS, SOL_DECIMALS)} SOL`}
-          />
-          <DetailRow
-            label="Priority"
-            value={`${formatTokenAmount(priorityLamports, SOL_DECIMALS)} SOL`}
-          />
+          <DetailRow label="Fee" value={networkFee ?? VALUE_UNKNOWN} testID="tx-confirm-fee" />
+          <DetailRow label="Priority" value={TIER_LABEL[intent.priorityLevel]} testID="tx-confirm-priority" />
+          {fee !== null && fee.rentLamports > 0n ? (
+            <DetailRow label={FEE_ROW_RENT} value={solAmount(fee.rentLamports)} testID="tx-confirm-rent" />
+          ) : null}
+          {fee !== null && fee.markupLamports > 0n ? (
+            <DetailRow label={FEE_ROW_MARKUP} value={solAmount(fee.markupLamports)} testID="tx-confirm-markup" />
+          ) : null}
           <DetailRow
             label="From"
             value={accountWithAddress(intent.from.label, shortAccountAddress(intent.from.address), intent.from.isMain)}
@@ -151,6 +148,12 @@ export function TxConfirmScreen({intent, onBroadcast, onCancel}: TxConfirmScreen
             <ChecksumAddress address={intent.recipient} style={styles.toValue} />
           </View>
         </Card>
+
+        {fee === null ? (
+          <Text variant="caption" className="text-danger mb-4" accessibilityRole="alert">
+            {SEND_FEE_INVALID}
+          </Text>
+        ) : null}
 
         {/* First-time-recipient warning callout */}
         {isFirstTimeRecipient && !firstTimeDismissed && (

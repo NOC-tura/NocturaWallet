@@ -1,6 +1,7 @@
 import React from 'react';
-import {render, fireEvent} from '@testing-library/react-native';
+import {render, fireEvent, waitFor} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
+import type {TransferIntent} from '../../../types/transfer';
 
 // ── Module mocks (jest.mock is hoisted above all imports) ─────────────────────
 
@@ -280,4 +281,42 @@ it('M1d review M10: the recipient uses the same 6…6 short form as the From row
   const r = render(withSafeArea(<TxConfirmScreen intent={{...intent, recipient: to}} onBroadcast={jest.fn()} onCancel={jest.fn()} />));
   expect(r.getAllByText(/HAgk14…3DKpqk/).length).toBeGreaterThanOrEqual(1); // the recipient row (the From row is another address)
   expect(r.queryByText(/HAgk14\.\.\./)).toBeNull();
+});
+
+describe('send-fee-truth — #20 and the Unlock modal show the carried fee (owner 2026-11-28)', () => {
+  const NOC = 'B61SyRxF2b8JwSLZHgEUF6rtn6NUikkrK1EMEgP6nhXW';
+  const token = {...intent, tokenMint: NOC, tokenSymbol: 'NOC', amount: '1', sourceBalances: {solBalance: '10000000', tokenBalances: {[NOC]: '900000000000'}}};
+  const show = (i: TransferIntent) => render(withSafeArea(<TxConfirmScreen intent={i} onBroadcast={jest.fn()} onCancel={jest.fn()} />));
+  const navigate = () => (jest.requireMock('@react-navigation/native') as {useNavigation: () => {navigate: jest.Mock}}).useNavigation().navigate;
+  const value = (r: ReturnType<typeof render>, id: string): unknown => r.getByTestId(id).props.children;
+  beforeEach(() => navigate().mockClear());
+
+  it('the on-chain case: Fee 0.000007 SOL, Priority "Normal", no other fee rows', () => {
+    const r = show(token);
+    expect(value(r, 'tx-confirm-fee')).toBe('0.000007 SOL');
+    expect(value(r, 'tx-confirm-priority')).toBe('Normal');
+    expect(r.queryByTestId('tx-confirm-rent')).toBeNull();
+    expect(r.queryByTestId('tx-confirm-markup')).toBeNull();
+  });
+
+  it('createAta from #19 → the 65 000 fee and the carried rent; a carried markup → its row', () => {
+    const r = show({...token, createAta: true, markupLamports: '20000'});
+    expect(value(r, 'tx-confirm-fee')).toBe('0.00000825 SOL');
+    expect(value(r, 'tx-confirm-rent')).toBe('0.00148844 SOL');
+    expect(value(r, 'tx-confirm-markup')).toBe('0.00002 SOL');
+  });
+
+  it('the Unlock modal gets the same network fee (Instant at a congested 5 000 000 → 0.000205 SOL)', async () => {
+    const r = show({...token, priorityLevel: 'urgent' as const, priorityFeeMicroLamports: 5_000_000});
+    expect(value(r, 'tx-confirm-priority')).toBe('Instant');
+    fireEvent.press(r.getByTestId('tx-confirm-send'));
+    await waitFor(() => expect(navigate()).toHaveBeenCalledWith('UnlockSend', expect.objectContaining({networkFee: '0.000205 SOL'})));
+  });
+
+  it('an unusable carried price → the fee reads "—", Send is disabled, the reason is shown', () => {
+    const r = show({...token, priorityFeeMicroLamports: 99_000_000});
+    expect(value(r, 'tx-confirm-fee')).toBe('—');
+    expect(r.getByText(/E_SEND_FEE\)/)).toBeTruthy();
+    expect(r.getByTestId('tx-confirm-send').props.accessibilityState?.disabled).toBe(true);
+  });
 });

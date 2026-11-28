@@ -43,7 +43,7 @@ import {TokenPickerSheet} from '../../components/TokenPickerSheet';
 import {useSendFeeQuote} from '../../hooks/useSendFeeQuote';
 import {useTransferMarkupLamports} from '../../hooks/useTransferMarkupLamports';
 import {sendFeeFor, type SendFee} from '../../modules/solana/sendFee';
-import {FEE_ESTIMATING, FEE_NEEDS_RECIPIENT, FEE_RETRY, FEE_ROW_MARKUP, FEE_ROW_RENT, TIER_LABEL, belowMinimumLine, feeShortLine, solAmount} from '../../copy/sendFee';
+import {FEE_ESTIMATING, FEE_NEEDS_RECIPIENT, FEE_RETRY, FEE_ROW_MARKUP, FEE_ROW_RENT, SEND_SHORT_FEE_UNKNOWN, TIER_LABEL, belowMinimumLine, feeShortLine, solAmount} from '../../copy/sendFee';
 import type {PriorityLevel} from '../../../core/solana/priorityFee';
 
 // send-fee-truth (owner 2026-11-28): no fee table here. Each speed's price and the chain's rent minimums are
@@ -691,12 +691,19 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
             {insufficientBalance ? (
               <View className="flex-row items-center gap-2 mt-2">
                 <AlertTriangle size={12} color="#FF5C6A" strokeWidth={2} />
-                <Text variant="caption" className="text-danger flex-1">
-                  Insufficient balance — short by{' '}
-                  <Text variant="caption" numeral className="text-danger">
-                    {formatTokenAmount(shortBy, selectedToken.decimals)} {selectedToken.symbol}
+                {isSolSend && selectedFee === null ? (
+                  // the fee is unknown: amount − balance would understate the shortfall by the fee — no figure
+                  <Text variant="caption" className="text-danger flex-1" testID="send-short-no-figure">
+                    {SEND_SHORT_FEE_UNKNOWN}
                   </Text>
-                </Text>
+                ) : (
+                  <Text variant="caption" className="text-danger flex-1">
+                    Insufficient balance — short by{' '}
+                    <Text variant="caption" numeral className="text-danger">
+                      {formatTokenAmount(shortBy, selectedToken.decimals)} {selectedToken.symbol}
+                    </Text>
+                  </Text>
+                )}
               </View>
             ) : null}
             {feeShortBy > 0n ? (

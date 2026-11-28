@@ -159,3 +159,22 @@ it('M3: retry with nothing failed (the screen found a value unusable) re-reads t
     expect(mockRent).toHaveBeenCalledTimes(4);
   });
 });
+
+it('review 3 B: retry for a failed price read runs while the account read is still in flight, and a second tap does not double-fire it', async () => {
+  let release: (v: boolean) => void = () => undefined;
+  mockResolveCreateAta.mockImplementation(() => new Promise<boolean>(res => { release = res; }));
+  mockEstimate.mockRejectedValueOnce(new Error('rpc'));
+  const {result} = renderHook(() => useSendFeeQuote(NOC, RECIPIENT), {wrapper});
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'error'}));
+  expect(mockResolveCreateAta).toHaveBeenCalledTimes(1); // the account read has not settled
+  mockEstimate.mockImplementationOnce(() => new Promise(() => undefined)); // the retry's read stays in flight
+  act(() => result.current.retry());
+  await waitFor(() => expect(mockEstimate).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'})); // rendered as reading: the taps below see it (as in M6)
+  act(() => result.current.retry());
+  act(() => result.current.retry());
+  expect(mockEstimate).toHaveBeenCalledTimes(2);
+  expect(mockResolveCreateAta).toHaveBeenCalledTimes(1);
+  await act(async () => release(true));
+  expect(result.current.quote).toEqual({status: 'loading'}); // the retried price read is still running
+});

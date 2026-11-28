@@ -79,13 +79,14 @@ export function useSendFeeQuote(tokenMint: string, recipient: string | null): {q
   const refetchRent = rent.refetch;
   const refetchAccount = account.refetch;
   const retry = useCallback(() => {
-    // a read is already running (a retry in flight): a second tap must not cancel and restart it
-    if (prices.isFetching || rent.isFetching || account.isFetching) return;
+    // each read is re-run on its own: a failed price or rent read does not wait for the account read, and a read
+    // that is already running (a retry in flight) is never cancelled and restarted by a second tap
     // nothing failed and the screen still asks: it found a value unusable — read the prices and the rent again
-    const all = !pricesFailed && !rentFailed && !accountFailed;
-    if (pricesFailed || all) refetchPrices().catch(() => undefined);
-    if (rentFailed || all) refetchRent().catch(() => undefined);
-    if (accountFailed) refetchAccount().catch(() => undefined);
+    // (and no read is running: a retry in flight reads as 'not failed' too, and must not trigger this)
+    const all = !pricesFailed && !rentFailed && !accountFailed && !prices.isFetching && !rent.isFetching && !account.isFetching;
+    if ((pricesFailed || all) && !prices.isFetching) refetchPrices().catch(() => undefined);
+    if ((rentFailed || all) && !rent.isFetching) refetchRent().catch(() => undefined);
+    if (accountFailed && !account.isFetching) refetchAccount().catch(() => undefined);
   }, [pricesFailed, rentFailed, accountFailed, refetchPrices, refetchRent, refetchAccount, prices.isFetching, rent.isFetching, account.isFetching]);
 
   let quote: SendFeeQuote;

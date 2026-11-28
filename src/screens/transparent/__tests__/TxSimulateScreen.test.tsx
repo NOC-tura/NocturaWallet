@@ -1,6 +1,7 @@
 import React from 'react';
 import {render, fireEvent, waitFor} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
+import type {TransferIntent} from '../../../types/transfer';
 
 // ── Module mocks (jest.mock is hoisted above all imports) ─────────────────────
 // These mocks intercept the lazy require() calls in the try/catch block inside
@@ -27,18 +28,14 @@ jest.mock('../../../modules/solana/simulation', () => ({
   simulateTransaction: jest.fn().mockResolvedValue({success: true}),
 }));
 
+const mockResolveCreateAta = jest.fn().mockResolvedValue(false); // default at declaration: older token-path tests must not see undefined
+const mockBuildSol = jest.fn().mockResolvedValue({});
+const mockBuildSpl = jest.fn().mockResolvedValue({});
 jest.mock('../../../modules/solana/transactionBuilder', () => ({
-  buildTransferTx: jest.fn().mockResolvedValue({}),
-  buildSPLTransferTx: jest.fn().mockResolvedValue({}),
-  // Mirror the real module: a partial mock leaves new exports undefined, and
-  // calling one throws inside the effect, which renders as a simulation
-  // failure rather than a missing-export error.
-  computeUnitLimitFor: jest.requireActual('../../../modules/solana/transactionBuilder')
-    .computeUnitLimitFor,
-}));
-
-jest.mock('../../../modules/solana/priorityFee', () => ({
-  estimatePriorityFee: jest.fn().mockResolvedValue(50_000),
+  buildTransferTx: (p: unknown) => mockBuildSol(p),
+  buildSPLTransferTx: (p: unknown) => mockBuildSpl(p),
+  resolveCreateAta: (...a: unknown[]) => mockResolveCreateAta(...a),
+  resolveSourceTokenAccount: jest.fn().mockResolvedValue(null),
 }));
 
 jest.mock('../../../modules/solana/simulationChecks', () => ({
@@ -181,8 +178,7 @@ it('while simulating, the eyebrow names the build\'s chain: devnet RPC on devnet
 });
 
 it('M1d (spec §3.3, §4.2, plan A8): the SOURCE is the sender, its balance gives "After", #19 says "From: Account 4 · …"', async () => {
-  const {buildTransferTx} = require('../../../modules/solana/transactionBuilder') as {buildTransferTx: jest.Mock};
-  buildTransferTx.mockClear();
+  mockBuildSol.mockClear();
   const from = {scheme: 'slip10:3', address: '3YqEpfo3c818GhvbQ1UmVY1nJxw16vtu4JB9peJXT94k', label: 'Account 4', isMain: false};
   const r = render(
     withSafeArea(
@@ -190,10 +186,10 @@ it('M1d (spec §3.3, §4.2, plan A8): the SOURCE is the sender, its balance give
     ),
   );
   expect(r.getByTestId('tx-simulate-from')).toHaveTextContent('From: Account 4 · 3YqEpf…JXT94k');
-  await waitFor(() => expect(buildTransferTx).toHaveBeenCalled());
-  expect((buildTransferTx.mock.calls[0]![0] as {sender: {toBase58(): string}}).sender.toBase58()).toBe(from.address);
-  // 3,000,000 − 1,000,000 sent − 5,000 base fee − 0 priority = 1,995,000 lamports
-  await waitFor(() => expect(r.getByText('0.001995 SOL')).toBeTruthy());
+  await waitFor(() => expect(mockBuildSol).toHaveBeenCalled());
+  expect((mockBuildSol.mock.calls[0]![0] as {sender: {toBase58(): string}}).sender.toBase58()).toBe(from.address);
+  // 3,000,000 − 1,000,000 sent − 5,050 network fee (5,000 + 50,000 µL × 1,000 CU) = 1,994,950 lamports
+  await waitFor(() => expect(r.getByText('0.00199495 SOL')).toBeTruthy());
 });
 
 it('M1d: the main account reads "From: Account 1 (main) · …"', () => {
@@ -205,4 +201,102 @@ it('M1d review M10: the recipient uses the same 6…6 short form as the From lin
   const to = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk';
   const r = render(withSafeArea(<TxSimulateScreen intent={{...intent, recipient: to}} onContinue={jest.fn()} onCancel={jest.fn()} />));
   expect(r.getByText('HAgk14…3DKpqk')).toBeTruthy();
+});
+
+describe('send-fee-truth — #19 simulates and shows the carried values (owner 2026-11-28)', () => {
+  const NOC = 'B61SyRxF2b8JwSLZHgEUF6rtn6NUikkrK1EMEgP6nhXW';
+  const TO = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk';
+  const FROM = 'So11111111111111111111111111111111111111112';
+  const token = {...intent, recipient: TO, tokenMint: NOC, tokenSymbol: 'NOC', amount: '1', from: {...intent.from, address: FROM}, sourceBalances: {solBalance: '10000000', tokenBalances: {[NOC]: '5000000000'}}};
+  const show = (i: TransferIntent, onContinue = jest.fn()) => render(withSafeArea(<TxSimulateScreen intent={i} onContinue={onContinue} onCancel={jest.fn()} />));
+  const ready = (r: ReturnType<typeof render>) => waitFor(() => expect(r.getByTestId('tx-simulate-continue').props.accessibilityLabel).toBe('Continue to confirm'));
+  const value = (r: ReturnType<typeof render>, id: string): unknown => r.getByTestId(id).props.children;
+
+  beforeEach(() => {
+    mockResolveCreateAta.mockReset().mockResolvedValue(false);
+    mockBuildSol.mockClear();
+    mockBuildSpl.mockClear();
+  });
+
+  it('the on-chain case: Normal token send at 50 000 → built with price 50 000 / limit 40 000, shown as 0.000007 SOL', async () => {
+    const r = show(token);
+    await ready(r);
+    expect(mockBuildSpl).toHaveBeenCalledWith(expect.objectContaining({priorityFee: 50_000, computeUnitLimit: 40_000, createAta: false}));
+    expect(value(r, 'tx-simulate-fee')).toBe('− 0.000007 SOL');
+    expect(value(r, 'tx-simulate-priority')).toBe('Normal');
+    expect(value(r, 'tx-simulate-after')).toBe('0.009993 SOL'); // 10 000 000 − 7 000
+    expect(r.queryByTestId('tx-simulate-rent')).toBeNull();
+    expect(r.queryByTestId('tx-simulate-markup')).toBeNull();
+    expect(r.queryByTestId('tx-simulate-fee-note')).toBeNull();
+  });
+
+  it('a carried price above the floor is the one simulated and shown (fast, 1 000 000 → 0.000045 SOL)', async () => {
+    const r = show({...token, priorityLevel: 'fast' as const, priorityFeeMicroLamports: 1_000_000});
+    await ready(r);
+    expect(mockBuildSpl).toHaveBeenCalledWith(expect.objectContaining({priorityFee: 1_000_000}));
+    expect(value(r, 'tx-simulate-fee')).toBe('− 0.000045 SOL');
+    expect(value(r, 'tx-simulate-priority')).toBe('Fast');
+  });
+
+  it('SOL: limit 1 000 → 0.00000505 SOL; After = balance − amount − fee', async () => {
+    const r = show({...intent, recipient: TO, from: {...intent.from, address: FROM}});
+    await ready(r);
+    expect(mockBuildSol).toHaveBeenCalledWith(expect.objectContaining({priorityFee: 50_000, computeUnitLimit: 1_000}));
+    expect(value(r, 'tx-simulate-fee')).toBe('− 0.00000505 SOL');
+    expect(value(r, 'tx-simulate-after')).toBe('0.99899495 SOL'); // 1 SOL − 0.001 − 5 050
+  });
+
+  it('Review Focus 2 + M5: #19 finds the account must be created (#12 said no) → the 65 000 fee, the CARRIED rent, After less both, a note that the fee changed; the carried values are untouched and #20 gets createAta true', async () => {
+    mockResolveCreateAta.mockResolvedValue(true);
+    const onContinue = jest.fn();
+    const r = show(token, onContinue);
+    await ready(r);
+    expect(mockBuildSpl).toHaveBeenCalledWith(expect.objectContaining({priorityFee: 50_000, computeUnitLimit: 65_000, createAta: true}));
+    expect(value(r, 'tx-simulate-fee')).toBe('− 0.00000825 SOL');
+    expect(value(r, 'tx-simulate-rent')).toBe('− 0.00148844 SOL');
+    expect(value(r, 'tx-simulate-after')).toBe('0.00850331 SOL'); // 10 000 000 − 8 250 − 1 488 440
+    expect(value(r, 'tx-simulate-fee-note')).toBe("The recipient's token account has to be created — the fee is higher than on the previous screen.");
+    fireEvent.press(r.getByTestId('tx-simulate-continue'));
+    await waitFor(() => expect(onContinue).toHaveBeenCalledWith({...token, createAta: true}));
+  });
+
+  it('M5 the other way: #12 said create, #19 finds the account → the lower fee, no rent row, the note', async () => {
+    const r = show({...token, createAta: true});
+    await ready(r);
+    expect(value(r, 'tx-simulate-fee')).toBe('− 0.000007 SOL');
+    expect(r.queryByTestId('tx-simulate-rent')).toBeNull();
+    expect(value(r, 'tx-simulate-fee-note')).toBe("The recipient's token account already exists — the fee is lower than on the previous screen.");
+  });
+
+  it('the account read fails on #19 → #12\'s answer is kept (never a blind true), no note', async () => {
+    mockResolveCreateAta.mockRejectedValue(new Error('rpc'));
+    const r = show(token);
+    await ready(r);
+    expect(mockBuildSpl).toHaveBeenCalledWith(expect.objectContaining({createAta: false, computeUnitLimit: 40_000}));
+    expect(r.queryByTestId('tx-simulate-fee-note')).toBeNull();
+  });
+
+  it('the CARRIED markup is its own row and leaves After — #19 does not read the live one', async () => {
+    const r = show({...token, markupLamports: '20000'});
+    await ready(r);
+    expect(value(r, 'tx-simulate-fee')).toBe('− 0.000007 SOL');
+    expect(value(r, 'tx-simulate-markup')).toBe('− 0.00002 SOL');
+    expect(value(r, 'tx-simulate-after')).toBe('0.009973 SOL');
+  });
+
+  it('a balance that does not cover it: After is "—", never "0 SOL"', async () => {
+    const r = show({...token, sourceBalances: {solBalance: '1000', tokenBalances: {}}});
+    await ready(r);
+    expect(value(r, 'tx-simulate-after')).toBe('—');
+  });
+
+  it.each([
+    ['price 0', {priorityFeeMicroLamports: 0}],
+    ['markup not a number', {markupLamports: 'x'}],
+    ['rent above its bound', {tokenAccountRentLamports: '9999999'}],
+  ])('Review Focus: an unusable carried value (%s) → nothing is built, the screen fails with E_SEND_FEE', async (_name, over) => {
+    const r = show({...token, ...over});
+    await waitFor(() => expect(r.getByText(/E_SEND_FEE\)/)).toBeTruthy());
+    expect(mockBuildSpl).not.toHaveBeenCalled();
+  });
 });

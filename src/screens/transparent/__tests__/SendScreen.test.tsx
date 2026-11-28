@@ -892,6 +892,23 @@ describe('send-fee-truth — #12 shows what will be signed and refuses what the 
     expect(r.getByText('0.00000005 SOL')).toBeTruthy();
   });
 
+  it('review 3 A: while the SOL fee is unknown, "not enough" shows no figure (it would understate by the fee); with a known fee the exact figure stays', () => {
+    for (const q of [{status: 'loading'}, {status: 'error'}]) {
+      mockQuote.current = q;
+      const r = render(<SendScreen onReview={jest.fn()} />);
+      fillSol(r, '2'); // 1 SOL balance
+      expect(r.getByTestId('send-short-no-figure')).toBeTruthy();
+      expect(r.queryByText(/short by/)).toBeNull();
+      expect(text(r, 'send-short-no-figure')).not.toMatch(/\d/);
+      r.unmount();
+    }
+    mockQuote.current = READY_QUOTE;
+    const r2 = render(<SendScreen onReview={jest.fn()} />);
+    fillSol(r2, '2');
+    expect(r2.queryByTestId('send-short-no-figure')).toBeNull();
+    expect(r2.getByText('1.00000505 SOL')).toBeTruthy(); // 2 + 5 050 lamports − 1 SOL
+  });
+
   it('I2 (a): a token change ends MAX — back on SOL the amount stays empty', () => {
     mockSendPublic.current = withNoc('1000000000');
     const r = render(<SendScreen onReview={jest.fn()} />);
