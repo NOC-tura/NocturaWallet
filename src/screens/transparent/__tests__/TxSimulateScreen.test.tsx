@@ -299,4 +299,33 @@ describe('send-fee-truth — #19 simulates and shows the carried values (owner 2
     await waitFor(() => expect(r.getByText(/E_SEND_FEE\)/)).toBeTruthy());
     expect(mockBuildSpl).not.toHaveBeenCalled();
   });
+
+  it('review 3 (5): a MAX SOL send leaves exactly zero → After reads "0 SOL", not "—"', async () => {
+    const r = show({...intent, recipient: TO, from: {...intent.from, address: FROM}, sourceBalances: {solBalance: '1005050', tokenBalances: {}}}); // 0.001 SOL + 5 050 fee
+    await ready(r);
+    expect(value(r, 'tx-simulate-after')).toBe('0 SOL');
+  });
+
+  it('review 3 (6): the account read fails and #12 said create → #12\'s answer is kept: built with createAta true / 65 000, rent row, no note', async () => {
+    mockResolveCreateAta.mockRejectedValue(new Error('rpc'));
+    const onContinue = jest.fn();
+    const r = show({...token, createAta: true}, onContinue);
+    await ready(r);
+    expect(mockBuildSpl).toHaveBeenCalledWith(expect.objectContaining({createAta: true, computeUnitLimit: 65_000}));
+    expect(value(r, 'tx-simulate-rent')).toBe('− 0.00148844 SOL');
+    expect(r.queryByTestId('tx-simulate-fee-note')).toBeNull();
+    fireEvent.press(r.getByTestId('tx-simulate-continue'));
+    await waitFor(() => expect(onContinue).toHaveBeenCalledWith({...token, createAta: true}));
+  });
+
+  it('review 3 (8): "Continue anyway" after a failed simulation hands on what #19\'s own account read found', async () => {
+    mockResolveCreateAta.mockResolvedValue(true);
+    const {simulateTransaction} = require('../../../modules/solana/simulation') as {simulateTransaction: jest.Mock};
+    simulateTransaction.mockResolvedValueOnce({success: false, error: {action: 'boom', code: 'E1', message: 'boom'}});
+    const onContinue = jest.fn();
+    const r = show(token, onContinue);
+    await waitFor(() => expect(r.getByTestId('tx-simulate-retry')).toBeTruthy());
+    fireEvent.press(r.getByTestId('tx-simulate-continue'));
+    await waitFor(() => expect(onContinue).toHaveBeenCalledWith({...token, createAta: true}));
+  });
 });

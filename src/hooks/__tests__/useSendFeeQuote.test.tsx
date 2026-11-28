@@ -168,13 +168,76 @@ it('review 3 B: retry for a failed price read runs while the account read is sti
   await waitFor(() => expect(result.current.quote).toEqual({status: 'error'}));
   expect(mockResolveCreateAta).toHaveBeenCalledTimes(1); // the account read has not settled
   mockEstimate.mockImplementationOnce(() => new Promise(() => undefined)); // the retry's read stays in flight
-  act(() => result.current.retry());
-  await waitFor(() => expect(mockEstimate).toHaveBeenCalledTimes(2));
-  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'})); // rendered as reading: the taps below see it (as in M6)
-  act(() => result.current.retry());
-  act(() => result.current.retry());
+  // three taps in ONE act, before any re-render: the read must be joined, never restarted
+  await act(async () => {
+    result.current.retry();
+    result.current.retry();
+    result.current.retry();
+  });
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'})); // lets react-query's batched notification land inside act
   expect(mockEstimate).toHaveBeenCalledTimes(2);
   expect(mockResolveCreateAta).toHaveBeenCalledTimes(1);
   await act(async () => release(true));
-  expect(result.current.quote).toEqual({status: 'loading'}); // the retried price read is still running
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'})); // the retried price read is still running
+});
+
+it('review 3 B (R2): an out-of-band token-account rent is repeated by retry even while the account read is in flight', async () => {
+  let release: (v: boolean) => void = () => undefined;
+  mockResolveCreateAta.mockImplementation(() => new Promise<boolean>(res => { release = res; }));
+  mockRent.mockImplementation(async (n: number) => (n === 0 ? RENT.account : 100));
+  const {result} = renderHook(() => useSendFeeQuote(NOC, RECIPIENT), {wrapper});
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'error'}));
+  expect(mockRent).toHaveBeenCalledTimes(2);
+  mockRent.mockImplementation(chainRent); // the chain now answers sensibly
+  await act(async () => {
+    result.current.retry();
+  });
+  await waitFor(() => expect(mockRent).toHaveBeenCalledTimes(4));
+  expect(mockEstimate).toHaveBeenCalledTimes(1); // only the rent
+  await act(async () => release(false));
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+});
+
+it('review 3 B: an account retry in flight is not a reason to re-read the prices or the rent under the user', async () => {
+  mockResolveCreateAta.mockRejectedValueOnce(new Error('rpc'));
+  const {result} = renderHook(() => useSendFeeQuote(NOC, RECIPIENT), {wrapper});
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'error'}));
+  mockResolveCreateAta.mockImplementationOnce(() => new Promise(() => undefined));
+  await act(async () => {
+    result.current.retry();
+  });
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'}));
+  await act(async () => {
+    result.current.retry();
+  });
+  expect(mockEstimate).toHaveBeenCalledTimes(1);
+  expect(mockRent).toHaveBeenCalledTimes(2);
+  expect(mockResolveCreateAta).toHaveBeenCalledTimes(2);
+});
+
+it('review 3 B: taps before any re-render join the read already running — also when the query holds data (the screen found a value unusable)', async () => {
+  const {result} = renderHook(() => useSendFeeQuote('native', null), {wrapper});
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+  mockEstimate.mockImplementationOnce(() => new Promise(() => undefined));
+  await act(async () => {
+    result.current.retry();
+    result.current.retry();
+    result.current.retry();
+  });
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'loading'}));
+  expect(mockEstimate).toHaveBeenCalledTimes(2); // the first read + ONE re-read
+  expect(mockRent).toHaveBeenCalledTimes(4); // the first two + ONE re-read's two
+});
+
+it('review 3 B (R2): an out-of-band token-account rent with no account read in flight re-reads the rent only, not the prices', async () => {
+  mockRent.mockImplementation(async (n: number) => (n === 0 ? RENT.account : 100));
+  const {result} = renderHook(() => useSendFeeQuote(NOC, null), {wrapper});
+  await waitFor(() => expect(result.current.quote).toEqual({status: 'error'}));
+  mockRent.mockImplementation(chainRent);
+  await act(async () => {
+    result.current.retry();
+  });
+  await waitFor(() => expect(result.current.quote.status).toBe('needs-recipient'));
+  expect(mockEstimate).toHaveBeenCalledTimes(1);
+  expect(mockRent).toHaveBeenCalledTimes(4);
 });

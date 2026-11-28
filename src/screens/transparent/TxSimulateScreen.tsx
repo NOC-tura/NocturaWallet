@@ -108,7 +108,8 @@ function deltaFor(intent: TransferIntent, createAta: boolean): DeltaInfo {
 
 type SimState =
   | 'simulating'
-  | {kind: 'ready'; checks: TransferCheck[]; delta: DeltaInfo}
+  /** createAta: the value the delta was priced with — the one #20 receives (priced and handed on together) */
+  | {kind: 'ready'; checks: TransferCheck[]; delta: DeltaInfo; createAta: boolean}
   | {kind: 'failed'; reason: string};
 
 // ── Props ────────────────────────────────────────────────────────────────────
@@ -187,9 +188,8 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
                 new PublicKey(intent.tokenMint),
               );
             } catch {
-              // RPC failure — keep #12's own read (intent.createAta); the simulation
-              // below surfaces any resulting problem.
-              effectiveCreateAta = intent.createAta;
+              // RPC failure — effectiveCreateAta stays #12's own read (intent.createAta); the
+              // simulation below surfaces any resulting problem.
             }
             if (cancelled) return;
             setResolvedCreateAta(effectiveCreateAta);
@@ -262,7 +262,7 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
             const checks = await _deriveTransferChecks(recipientPk, inspectable);
             if (cancelled) return;
 
-            setSimState({kind: 'ready', checks, delta});
+            setSimState({kind: 'ready', checks, delta, createAta: effectiveCreateAta});
           } else {
             if (cancelled) return;
             const reason =
@@ -280,7 +280,7 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
         // modulesLoaded && !publicKey guard above handles an empty source address.
         if (cancelled) return;
         try {
-          setSimState({kind: 'ready', checks: [], delta: deltaFor(intent, intent.createAta)});
+          setSimState({kind: 'ready', checks: [], delta: deltaFor(intent, intent.createAta), createAta: intent.createAta});
         } catch (err) {
           setSimState({kind: 'failed', reason: err instanceof Error ? err.message : 'Simulation failed'});
         }
@@ -301,7 +301,8 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
     const now = Date.now();
     if (now - lastTapRef.current < 500) return;
     lastTapRef.current = now;
-    onContinue({...intent, createAta: resolvedCreateAta});
+    if (typeof simState !== 'object' || simState.kind !== 'ready') return;
+    onContinue({...intent, createAta: simState.createAta});
   };
 
   const handleContinueAnyway = () => {

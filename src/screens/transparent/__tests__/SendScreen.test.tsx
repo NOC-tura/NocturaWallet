@@ -909,6 +909,19 @@ describe('send-fee-truth — #12 shows what will be signed and refuses what the 
     expect(r2.getByText('1.00000505 SOL')).toBeTruthy(); // 2 + 5 050 lamports − 1 SOL
   });
 
+  it('review 3 (7): a TOKEN send short of tokens keeps its exact figure while the fee is unknown (that figure does not depend on the fee)', () => {
+    mockSendPublic.current = withNoc('1000000000');
+    mockQuote.current = {status: 'loading'};
+    const r = render(<SendScreen onReview={jest.fn()} />);
+    fireEvent.press(r.getByTestId('token-picker'));
+    fireEvent.press(r.getByLabelText('Select NOC'));
+    fireEvent.changeText(r.getByTestId('recipient-input'), FOREIGN);
+    fireEvent.changeText(r.getByTestId('amount-input'), '6'); // holds 5
+    expect(r.queryByTestId('send-short-no-figure')).toBeNull();
+    expect(r.getByText(/short by/)).toBeTruthy();
+    expect(r.getByText('1 NOC')).toBeTruthy();
+  });
+
   it('I2 (a): a token change ends MAX — back on SOL the amount stays empty', () => {
     mockSendPublic.current = withNoc('1000000000');
     const r = render(<SendScreen onReview={jest.fn()} />);
