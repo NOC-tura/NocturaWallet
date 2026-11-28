@@ -5,7 +5,9 @@
  * computed by the code under test. Review r1 m8/m9: the seed and the secret are captured where they
  * are made (the real functions, wrapped) and their CONTENTS are checked after the call.
  */
-import {Keypair, PublicKey} from '@solana/web3.js';
+import {ComputeBudgetProgram, Keypair, PublicKey} from '@solana/web3.js';
+import {networkFeeLamports} from '../../../../core/solana/transfer';
+import {sendFeeFor} from '../sendFee';
 import {SendSignerMismatchError, submitTransparentTransfer} from '../sendTransaction';
 import {KeychainManager} from '../../keychain/keychainModule';
 import {base58} from '@scure/base';
@@ -141,4 +143,23 @@ describe('review I1: a token sent from a non-main account', () => {
     expect(amount).toBe(1_000n);
     expect(mockSendRaw).toHaveBeenCalledTimes(1);
   });
+});
+
+// send-fee-truth D8: the helper prices exactly the ComputeBudget values the real signer emits — on every branch
+it.each([
+  ['SOL', () => ({...sol(1, A1), priorityFee: 50_000}), {tokenMint: 'native', createAta: false}, 5_050n],
+  ['token', () => ({...spl(1, A1), priorityFee: 50_000}), {tokenMint: TEST_MINT, createAta: false}, 7_000n],
+  ['token + account creation', () => ({...spl(1, A1), createAta: true, priorityFee: 50_000}), {tokenMint: TEST_MINT, createAta: true}, 8_250n],
+] as const)('send-fee-truth D8 (%s): shown network fee = 5 000 + signed price × signed limit', async (_name, params, shape, expected) => {
+  const price = jest.mocked(ComputeBudgetProgram.setComputeUnitPrice);
+  const limit = jest.mocked(ComputeBudgetProgram.setComputeUnitLimit);
+  price.mockClear();
+  limit.mockClear();
+  await submitTransparentTransfer(params());
+  const signedPrice = Number(price.mock.calls[0]![0].microLamports);
+  const signedLimit = limit.mock.calls[0]![0].units;
+  expect(signedPrice).toBe(50_000);
+  const shown = sendFeeFor({...shape, priorityLevel: 'normal', priorityFeeMicroLamports: 50_000, markupLamports: '0', tokenAccountRentLamports: '1488440'});
+  expect(shown.networkLamports).toBe(networkFeeLamports(1, signedPrice, signedLimit));
+  expect(shown.networkLamports).toBe(expected);
 });

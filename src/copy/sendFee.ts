@@ -1,0 +1,39 @@
+/** Copy of the transparent Send's fee rows and refusals (send-fee-truth, 2026-11-28). English only. */
+import {formatTokenAmount} from '../utils/parseTokenAmount';
+import type {PriorityLevel} from '../../core/solana/priorityFee';
+
+const SOL_DECIMALS = 9;
+
+/** #12, while the price / rent / recipient account is being read */
+export const FEE_ESTIMATING = 'Estimating…';
+/** #12, a token is selected and no valid recipient yet: the fee depends on the recipient's token account */
+export const FEE_NEEDS_RECIPIENT = 'Enter the recipient to see the fee';
+/** #12, a read failed — a button */
+export const FEE_RETRY = 'Fee unavailable · tap to retry';
+export const FEE_ROW_MARKUP = 'Noctura fee';
+export const FEE_ROW_RENT = 'Recipient token account';
+/** #19 / #20 / #21: a carried value is not usable */
+export const SEND_FEE_INVALID = 'The fee for this send could not be verified. Start the send again. (E_SEND_FEE)';
+/** #21 / the signer: the Noctura fee is not the one that was shown. #21 offers only Done here, so the copy names no button it lacks (R4). */
+export const SEND_FEE_CHANGED = 'The Noctura fee changed since you reviewed this send. Nothing was sent. Start the send again. (E_SEND_FEE_CHANGED)';
+/** #19, its account read differs from #12's */
+export const FEE_NOTE_ACCOUNT_NEW = "The recipient's token account has to be created — the fee is higher than on the previous screen.";
+export const FEE_NOTE_ACCOUNT_EXISTS = "The recipient's token account already exists — the fee is lower than on the previous screen.";
+
+export const TIER_LABEL: Record<PriorityLevel, string> = {normal: 'Normal', fast: 'Fast', urgent: 'Instant'};
+
+export function solAmount(lamports: bigint): string {
+  return `${formatTokenAmount(lamports, SOL_DECIMALS)} SOL`;
+}
+
+/** #12, a token send whose SOL does not cover the network fee, the rent and the Noctura fee */
+export function feeShortLine(shortBy: bigint): string {
+  return `Not enough SOL for the fees — short by ${solAmount(shortBy)}`;
+}
+
+/** #12 (owner 2026-11-28): the send would leave a balance the network refuses — more than nothing, less than the minimum */
+export function belowMinimumLine(left: bigint, minimum: bigint, isSol: boolean): string {
+  return isSol
+    ? `This would leave ${solAmount(left)} on the account. An account must hold at least ${solAmount(minimum)} or nothing — send everything (MAX) or leave at least ${solAmount(minimum)}.`
+    : `After the fees this account would hold ${solAmount(left)}. An account must hold at least ${solAmount(minimum)} or nothing — add SOL before sending.`;
+}
