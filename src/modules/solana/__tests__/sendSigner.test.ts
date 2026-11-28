@@ -186,6 +186,18 @@ describe('send-fee-truth D10 — the signer signs only the Noctura fee the user 
     expect(mockSendRaw).not.toHaveBeenCalled();
   });
 
+  it('review I2: the fee changes WHILE the source account is being resolved → refused; nothing built or sent (the check is after that await)', async () => {
+    mockResolveSource.mockImplementationOnce(async () => {
+      usePresaleStore.setState({tgeStatus: 'claimable', isZeroFeeEligible: false});
+      return null;
+    });
+    await expect(submitTransparentTransfer(spl(1, A1))).rejects.toMatchObject({code: 'E_SEND_FEE_CHANGED'});
+    expect(mockResolveSource).toHaveBeenCalledTimes(1);
+    expect(mockBlockhash).not.toHaveBeenCalled();
+    expect(mockSendRaw).not.toHaveBeenCalled();
+    expect(mockSecrets.every(allZero)).toBe(true);
+  });
+
   it('positive control: the shown fee is the live one → signed and sent', async () => {
     usePresaleStore.setState({tgeStatus: 'claimable', isZeroFeeEligible: false});
     await expect(submitTransparentTransfer({...sol(1, A1), expectedMarkupLamports: getTransferMarkupLamports()})).resolves.toEqual({signature: 'SIG', lastValidBlockHeight: 1});

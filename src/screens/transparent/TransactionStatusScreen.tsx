@@ -175,6 +175,27 @@ export function TransactionStatusScreen({
         return;
       }
 
+      // review I1 (ruling): a Retry first asks whether an earlier attempt of this screen already landed (the
+      // status can read "expired" while the transaction is on chain). An adopted attempt is a success; the
+      // fee pre-flight below must never call a transfer that landed "Nothing was sent".
+      if (issuedSignatures.current.length > 0) {
+        try {
+          const landed = await findLandedSignature(getConnection(), issuedSignatures.current);
+          if (cancelled) return;
+          if (landed) {
+            setSignature(landed.signature);
+            setSlot(landed.slot);
+            setStage('success');
+            return;
+          }
+        } catch (e) {
+          if (cancelled) return;
+          setErrorMessage(e instanceof Error ? e.message : 'Transaction failed');
+          setStage('failed');
+          return;
+        }
+      }
+
       // send-fee-truth (owner 2026-11-28): the price, the Noctura fee and the rent are the ones #12 read and
       // every screen showed. They are checked once, before the keychain is asked; every attempt below — the
       // first, each resubmit, a Retry — signs with them. Nothing here estimates. A Noctura fee that is no
