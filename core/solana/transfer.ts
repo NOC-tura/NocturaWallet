@@ -24,7 +24,7 @@ export const TOKEN_ACCOUNT_SIZE = 165;
 
 /**
  * The rent-exempt minimum for a 165-byte token account: (165 + 128 bytes of account overhead) ×
- * 3 480 lamports per byte-year × 2 years = 2 039 280. Fixed, so the cost of creating the
+ * 3 480 lamports per byte-year × 2 years = 2 039 280. Extension (until its follow-up): fixed, so the cost of creating the
  * recipient's token account can be shown before signing without the rent-exemption RPC method,
  * which the coordinator proxy refuses (spec §4).
  *
