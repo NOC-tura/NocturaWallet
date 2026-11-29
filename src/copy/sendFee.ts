@@ -10,7 +10,12 @@ export const FEE_ESTIMATING = 'Estimating…';
 export const FEE_NEEDS_RECIPIENT = 'Enter the recipient to see the fee';
 /** #12, a read failed — a button */
 export const FEE_RETRY = 'Fee unavailable · tap to retry';
+export const FEE_ROW_NETWORK = 'Network fee';
 export const FEE_ROW_MARKUP = 'Noctura fee';
+/** #20 (owner 2026-11-29): a SOL send's Total = amount + network fee + rent + Noctura fee, in SOL */
+export const FEE_ROW_TOTAL = 'Total';
+/** #20 (owner 2026-11-29): a token send shows the token amount as Total and, separately, everything it takes in SOL */
+export const FEE_ROW_TOTAL_FEES = 'Total fees (SOL)';
 export const FEE_ROW_RENT = 'Recipient token account';
 /** #19 / #20 / #21: a carried value is not usable */
 export const SEND_FEE_INVALID = 'The fee for this send could not be verified. Start the send again. (E_SEND_FEE)';

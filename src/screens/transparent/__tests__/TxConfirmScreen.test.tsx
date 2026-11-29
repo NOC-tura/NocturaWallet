@@ -144,7 +144,7 @@ it('shows detail rows for network, fee, priority, from, to', () => {
   );
   expect(getByText('Network')).toBeTruthy();
   expect(getByText('Solana mainnet')).toBeTruthy();
-  expect(getByText('Fee')).toBeTruthy();
+  expect(getByText('Network fee')).toBeTruthy(); // final batch (c): was 'Fee' — #20 now says "Network fee" like every other screen
   expect(getByText('Priority')).toBeTruthy();
   expect(getByText('From')).toBeTruthy();
   expect(getByText('To')).toBeTruthy();
@@ -318,5 +318,72 @@ describe('send-fee-truth — #20 and the Unlock modal show the carried fee (owne
     expect(value(r, 'tx-confirm-fee')).toBe('—');
     expect(r.getByText(/E_SEND_FEE\)/)).toBeTruthy();
     expect(r.getByTestId('tx-confirm-send').props.accessibilityState?.disabled).toBe(true);
+  });
+});
+
+describe('final fix batch — #20 Total in SOL (owner 2026-11-29), "Network fee" label, the Unlock sheet\'s rows (Q2)', () => {
+  const NOC = 'B61SyRxF2b8JwSLZHgEUF6rtn6NUikkrK1EMEgP6nhXW';
+  const token = {...intent, tokenMint: NOC, tokenSymbol: 'NOC', amount: '1', sourceBalances: {solBalance: '10000000', tokenBalances: {[NOC]: '900000000000'}}};
+  const show = (i: TransferIntent) => render(withSafeArea(<TxConfirmScreen intent={i} onBroadcast={jest.fn()} onCancel={jest.fn()} />));
+  const navigate = () => (jest.requireMock('@react-navigation/native') as {useNavigation: () => {navigate: jest.Mock}}).useNavigation().navigate;
+  const value = (r: ReturnType<typeof render>, id: string): unknown => r.getByTestId(id).props.children;
+  const unlockParams = async (r: ReturnType<typeof render>): Promise<Record<string, unknown>> => {
+    fireEvent.press(r.getByTestId('tx-confirm-send'));
+    await waitFor(() => expect(navigate()).toHaveBeenCalledWith('UnlockSend', expect.anything()));
+    return navigate().mock.calls.find(c => c[0] === 'UnlockSend')![1] as Record<string, unknown>;
+  };
+  beforeEach(() => navigate().mockClear());
+
+  it('(c) the network-fee row is labelled "Network fee", never "Fee"', () => {
+    const r = show(intent);
+    expect(r.getByText('Network fee')).toBeTruthy();
+    expect(r.queryByText('Fee')).toBeNull();
+  });
+
+  it('SOL: Total = amount + network fee, exact (0.001 + 0.00000505)', () => {
+    const r = show(intent);
+    expect(value(r, 'tx-confirm-total')).toBe('0.00100505 SOL');
+    expect(r.queryByTestId('tx-confirm-total-fees')).toBeNull();
+  });
+
+  it('SOL with a Noctura fee: Total = amount + network fee + Noctura fee (0.001 + 0.00000505 + 0.00002)', () => {
+    const r = show({...intent, markupLamports: '20000'});
+    expect(value(r, 'tx-confirm-total')).toBe('0.00102505 SOL');
+  });
+
+  it('SOL with createAta set: no rent is taken, none is added (the Total is what sendFeeFor charges)', () => {
+    const r = show({...intent, createAta: true});
+    expect(value(r, 'tx-confirm-total')).toBe('0.00100505 SOL');
+  });
+
+  it('token: Total is the token amount; the SOL it takes is its own row — network fee + rent + Noctura fee, never added to the tokens', () => {
+    const r = show({...token, createAta: true, markupLamports: '20000'});
+    expect(value(r, 'tx-confirm-total')).toBe('1 NOC');
+    expect(r.getByText('Total fees (SOL)')).toBeTruthy();
+    expect(value(r, 'tx-confirm-total-fees')).toBe('0.00151669 SOL'); // 8 250 + 1 488 440 + 20 000
+  });
+
+  it('token without account creation or Noctura fee: Total fees = the network fee alone', () => {
+    const r = show(token);
+    expect(value(r, 'tx-confirm-total-fees')).toBe('0.000007 SOL');
+  });
+
+  it('an unusable carried value: the Total reads "—"', () => {
+    const r = show({...intent, priorityFeeMicroLamports: 99_000_000});
+    expect(value(r, 'tx-confirm-total')).toBe('—');
+  });
+
+  it('Q2: the Unlock sheet gets the rent and the Noctura fee when they apply, from the same carried values', async () => {
+    const r = show({...token, createAta: true, markupLamports: '20000'});
+    const p = await unlockParams(r);
+    expect(p).toMatchObject({networkFee: '0.00000825 SOL', recipientAccountRent: '0.00148844 SOL', nocturaFee: '0.00002 SOL'});
+  });
+
+  it('Q2: nothing to add → no rent / Noctura fee params (never a zero row)', async () => {
+    const r = show(token);
+    const p = await unlockParams(r);
+    expect(p.networkFee).toBe('0.000007 SOL');
+    expect(p.recipientAccountRent).toBeUndefined();
+    expect(p.nocturaFee).toBeUndefined();
   });
 });

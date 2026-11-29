@@ -8,7 +8,17 @@ import {Text, Button, Card} from '../../components/ui';
 import {addressBook} from '../../modules/addressBook/addressBookModule';
 import {accountWithAddress, VALUE_UNKNOWN} from '../../copy/accounts';
 import {sendFeeFor, type SendFee} from '../../modules/solana/sendFee';
-import {FEE_ROW_MARKUP, FEE_ROW_RENT, SEND_FEE_INVALID, TIER_LABEL, solAmount} from '../../copy/sendFee';
+import {
+  FEE_ROW_MARKUP,
+  FEE_ROW_NETWORK,
+  FEE_ROW_RENT,
+  FEE_ROW_TOTAL,
+  FEE_ROW_TOTAL_FEES,
+  SEND_FEE_INVALID,
+  TIER_LABEL,
+  solAmount,
+} from '../../copy/sendFee';
+import {parseTokenAmount} from '../../utils/parseTokenAmount';
 import {shortAccountAddress} from '../../modules/accounts/accountList';
 import {awaitUserAuth} from '../../modules/session/pendingAuth';
 import type {RootStackParamList} from '../../types/navigation';
@@ -21,6 +31,24 @@ import {
 } from '../../modules/solana/transferRisk';
 
 // ── Module-scope helpers ──────────────────────────────────────────────────────
+const SOL_DECIMALS = 9;
+
+/**
+ * Owner 2026-11-29: #20's Total, exact bigint, from sendFeeFor's figures. A SOL send: the amount plus everything
+ * the send takes (network fee + rent + Noctura fee), in SOL. A token send: the token amount, and the SOL it takes
+ * as a separate figure — the two are never added. null when the amount does not parse (shown as unknown).
+ */
+function totalsFor(intent: TransferIntent, fee: SendFee): {total: string; totalFees: string | null} | null {
+  if (intent.tokenMint !== 'native') {
+    return {total: `${intent.amount} ${intent.tokenSymbol}`, totalFees: solAmount(fee.totalLamports)};
+  }
+  try {
+    return {total: solAmount(parseTokenAmount(intent.amount, SOL_DECIMALS) + fee.totalLamports), totalFees: null};
+  } catch {
+    return null;
+  }
+}
+
 function safeBigInt(v: string | undefined): bigint {
   try {
     return v ? BigInt(v) : 0n;
@@ -72,6 +100,10 @@ export function TxConfirmScreen({intent, onBroadcast, onCancel}: TxConfirmScreen
     fee = null;
   }
   const networkFee = fee !== null ? solAmount(fee.networkLamports) : null;
+  const totals = fee !== null ? totalsFor(intent, fee) : null;
+  // Q2: the Unlock sheet lists the same rows #20 does, when they apply
+  const recipientAccountRent = fee !== null && fee.rentLamports > 0n ? solAmount(fee.rentLamports) : undefined;
+  const nocturaFee = fee !== null && fee.markupLamports > 0n ? solAmount(fee.markupLamports) : undefined;
 
   const sendDisabled = sending || fee === null || (highValue && typedConfirm !== TYPED_CONFIRM_SENTINEL);
 
@@ -90,6 +122,8 @@ export function TxConfirmScreen({intent, onBroadcast, onCancel}: TxConfirmScreen
       ticker: intent.tokenSymbol,
       recipient: intent.recipient,
       networkFee,
+      recipientAccountRent,
+      nocturaFee,
     });
     const approved = await authPromise;
     if (!approved) {
@@ -99,7 +133,7 @@ export function TxConfirmScreen({intent, onBroadcast, onCancel}: TxConfirmScreen
 
     // Auth approved — hand off to TransactionStatusScreen (#21) which owns broadcast.
     onBroadcast(intent);
-  }, [sending, intent, rootNav, onBroadcast, networkFee]);
+  }, [sending, intent, rootNav, onBroadcast, networkFee, recipientAccountRent, nocturaFee]);
 
   return (
     <SafeAreaView edges={['top', 'left', 'right']} className="flex-1 bg-bg-base">
@@ -127,13 +161,17 @@ export function TxConfirmScreen({intent, onBroadcast, onCancel}: TxConfirmScreen
         {/* Detail rows */}
         <Card className="mb-4 gap-3">
           <DetailRow label="Network" value={CHAIN.label} />
-          <DetailRow label="Fee" value={networkFee ?? VALUE_UNKNOWN} testID="tx-confirm-fee" />
+          <DetailRow label={FEE_ROW_NETWORK} value={networkFee ?? VALUE_UNKNOWN} testID="tx-confirm-fee" />
           <DetailRow label="Priority" value={TIER_LABEL[intent.priorityLevel]} testID="tx-confirm-priority" />
           {fee !== null && fee.rentLamports > 0n ? (
             <DetailRow label={FEE_ROW_RENT} value={solAmount(fee.rentLamports)} testID="tx-confirm-rent" />
           ) : null}
           {fee !== null && fee.markupLamports > 0n ? (
             <DetailRow label={FEE_ROW_MARKUP} value={solAmount(fee.markupLamports)} testID="tx-confirm-markup" />
+          ) : null}
+          <DetailRow label={FEE_ROW_TOTAL} value={totals?.total ?? VALUE_UNKNOWN} testID="tx-confirm-total" />
+          {intent.tokenMint !== 'native' ? (
+            <DetailRow label={FEE_ROW_TOTAL_FEES} value={totals?.totalFees ?? VALUE_UNKNOWN} testID="tx-confirm-total-fees" />
           ) : null}
           <DetailRow
             label="From"

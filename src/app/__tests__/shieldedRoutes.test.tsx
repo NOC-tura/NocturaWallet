@@ -492,3 +492,26 @@ describe('Shielded UX part B Task 6 carry: #10 names the pool by its plain word 
     expect(route?.params?.networkFee).toMatch(/ SOL$/);
   });
 });
+
+describe('send-fee-truth Q2: the UnlockSend route hands the rent and Noctura fee rows to the sheet', () => {
+  it('params with recipientAccountRent / nocturaFee → the sheet lists them; without → it does not', async () => {
+    const {ref, r} = routeNames({shielded: false});
+    await act(async () => {
+      (ref.navigate as (n: string, p?: object) => void)('UnlockSend', {
+        amount: '1', ticker: 'NOC', recipient: 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk',
+        networkFee: '0.00000825 SOL', recipientAccountRent: '0.00148844 SOL', nocturaFee: '0.00002 SOL',
+      });
+    });
+    expect(r.getByTestId('unlock-send-rent').props.children).toBe('0.00148844 SOL');
+    expect(r.getByTestId('unlock-send-markup').props.children).toBe('0.00002 SOL');
+    r.unmount();
+    const second = routeNames({shielded: false});
+    await act(async () => {
+      (second.ref.navigate as (n: string, p?: object) => void)('UnlockSend', {amount: '1', ticker: 'SOL', recipient: 'Gabc', networkFee: '0.00000505 SOL'});
+    });
+    expect(second.r.getByTestId('unlock-send-fee').props.children).toBe('0.00000505 SOL');
+    expect(second.r.queryByTestId('unlock-send-rent')).toBeNull();
+    expect(second.r.queryByTestId('unlock-send-markup')).toBeNull();
+    second.r.unmount();
+  });
+});

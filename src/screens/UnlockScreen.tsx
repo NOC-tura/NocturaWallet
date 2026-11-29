@@ -11,6 +11,7 @@ import {mmkvPublic} from '../store/mmkv/instances';
 import {MMKV_KEYS} from '../constants/mmkvKeys';
 import {cn} from '../utils/cn';
 import {unlockSecureStorage} from '../modules/session/secureStorageSession';
+import {FEE_ROW_MARKUP, FEE_ROW_NETWORK, FEE_ROW_RENT} from '../copy/sendFee';
 
 /**
  * #9 Unlock — Phase B migration · mirror /home/user/Downloads/index.html §s9
@@ -69,6 +70,10 @@ export interface SendIntent {
   recipient: string;
   /** Pre-formatted network fee string (e.g. "0.00021 SOL"). Optional. */
   networkFee?: string;
+  /** send-fee-truth Q2: pre-formatted rent of the recipient's new token account — given only when the Send creates it */
+  recipientAccountRent?: string;
+  /** send-fee-truth Q2: pre-formatted Noctura fee — given only when one is charged */
+  nocturaFee?: string;
 }
 
 interface UnlockScreenProps {
@@ -324,10 +329,18 @@ function UnlockKeypadView({
               />
               {sendIntent.networkFee ? (
                 <IntentRow
-                  label="Network fee"
+                  label={FEE_ROW_NETWORK}
                   value={sendIntent.networkFee}
                   numeral
+                  testID="unlock-send-fee"
                 />
+              ) : null}
+              {/* Q2 (owner 2026-11-29): the sheet authorises everything the send takes, from #20's carried values */}
+              {sendIntent.recipientAccountRent ? (
+                <IntentRow label={FEE_ROW_RENT} value={sendIntent.recipientAccountRent} numeral testID="unlock-send-rent" />
+              ) : null}
+              {sendIntent.nocturaFee ? (
+                <IntentRow label={FEE_ROW_MARKUP} value={sendIntent.nocturaFee} numeral testID="unlock-send-markup" />
               ) : null}
             </View>
           </View>
@@ -419,15 +432,16 @@ interface IntentRowProps {
   value: string;
   mono?: boolean;
   numeral?: boolean;
+  testID?: string;
 }
 
-function IntentRow({label, value, mono, numeral}: IntentRowProps) {
+function IntentRow({label, value, mono, numeral, testID}: IntentRowProps) {
   return (
     <View className="flex-row items-center justify-between py-1.5">
       <Text variant="body-sm" className="text-fg-tertiary">
         {label}
       </Text>
-      <Text variant="body-sm" mono={mono} numeral={numeral} className="text-fg-primary">
+      <Text variant="body-sm" mono={mono} numeral={numeral} className="text-fg-primary" testID={testID}>
         {value}
       </Text>
     </View>

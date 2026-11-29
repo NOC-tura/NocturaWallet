@@ -120,6 +120,8 @@ function UnlockSendScreenNav() {
   const ticker = typeof raw.ticker === 'string' ? raw.ticker : 'SOL';
   const recipient = typeof raw.recipient === 'string' ? raw.recipient : '';
   const networkFee = typeof raw.networkFee === 'string' ? raw.networkFee : undefined;
+  const recipientAccountRent = typeof raw.recipientAccountRent === 'string' ? raw.recipientAccountRent : undefined;
+  const nocturaFee = typeof raw.nocturaFee === 'string' ? raw.nocturaFee : undefined;
 
   return (
     <UnlockScreen
@@ -135,7 +137,7 @@ function UnlockSendScreenNav() {
         cancelAuth();
         navigation.replace('Onboarding');
       }}
-      sendIntent={{amount, ticker, recipient, networkFee}}
+      sendIntent={{amount, ticker, recipient, networkFee, recipientAccountRent, nocturaFee}}
     />
   );
 }
