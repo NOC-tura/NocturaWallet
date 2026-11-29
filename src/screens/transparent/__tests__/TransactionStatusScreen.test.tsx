@@ -890,4 +890,44 @@ describe('fix round 2 — a look-up that could not be answered never signs; Back
     expect(r.queryByText('Nothing has been sent yet')).toBeNull();
     r.unmount();
   });
+
+  it("N1 (the reviewer's probe): Done on \"Can't reach the network\", then the RPC returns with the first attempt expired and not found → never signed again (1 submit)", async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 10}).mockResolvedValueOnce({signature: 'S2', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockImplementation(rpcDown);
+    mockGetBlockHeight.mockImplementation(rpcDown);
+    const onDashboard = jest.fn();
+    const r = show(token, onDashboard);
+    await waitFor(() => expect(r.getByText('Broadcasting transaction…')).toBeTruthy());
+    const realNow = Date.now.bind(Date);
+    nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + 121_000);
+    await waitFor(() => expect(r.getByText("Can't reach the network")).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('tx-status-done'));
+    expect(onDashboard).toHaveBeenCalledTimes(1);
+    // the screen stays mounted (Done pushes the dashboard); the network answers again: S1 expired, not found
+    mockGetSignatureStatus.mockResolvedValue({value: null});
+    mockGetBlockHeight.mockResolvedValue(100);
+    // the next answered expiry check (~5 s) finds S1 expired and not found — the resubmit is where it would sign
+    await waitFor(() => expect(r.getByText(/not sent again from here/)).toBeTruthy(), {timeout: 15_000});
+    expect(mockSubmit).toHaveBeenCalledTimes(1); // the keychain is never asked again
+    expect(r.queryByTestId('tx-status-retry')).toBeNull();
+    r.unmount();
+  }, 40_000);
+
+  it('N1: Done on "slow" (stuck), then the attempt expires and is not found → never signed again (1 submit); Back-as-Done stops it too', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 10}).mockResolvedValueOnce({signature: 'S2', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockResolvedValue({value: null});
+    mockGetBlockHeight.mockResolvedValue(0); // still valid
+    const onDashboard = jest.fn();
+    const r = show(token, onDashboard);
+    await waitFor(() => expect(r.getByText('Broadcasting transaction…')).toBeTruthy());
+    const realNow = Date.now.bind(Date);
+    nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + 91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    expect(pressBack()).toBe(true); // Back = Done on slow
+    expect(onDashboard).toHaveBeenCalledTimes(1);
+    mockGetBlockHeight.mockResolvedValue(100); // now expired; the look-up finds nothing
+    await waitFor(() => expect(r.getByText(/not sent again from here/)).toBeTruthy(), {timeout: 15_000});
+    expect(mockSubmit).toHaveBeenCalledTimes(1);
+    r.unmount();
+  }, 40_000);
 });

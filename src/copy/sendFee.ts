@@ -88,3 +88,9 @@ export const TX_UNREACHABLE_SUB = 'This transaction may still arrive. Check Hist
 /** Fix round 2 (item 3): hardware / gesture Back while #21 is preparing, sending or checking */
 export const TX_BACK_BLOCKED_TITLE = 'Sending in progress';
 export const TX_BACK_BLOCKED_BODY = 'Stay on this screen until the result is shown. Leaving now could let the same payment be sent twice.';
+
+/**
+ * Fix round 3 N1: #21 was left with Done (or Back as Done) while an attempt could still be open. From then on
+ * it never signs again — it only keeps watching. Shown if the user comes back to it with no landed attempt.
+ */
+export const TX_LEFT_NOT_RESENT = 'This send was closed before its result was known, so it is not sent again from here. Check History before sending again.';

@@ -38,6 +38,7 @@ import {
   TX_BACK_BLOCKED_TITLE,
   TX_LOOKUP_UNAVAILABLE,
   TX_LOOKUP_UNAVAILABLE_TITLE,
+  TX_LEFT_NOT_RESENT,
   TX_RESENDING,
   TX_RESENDING_SUB,
   TX_UNREACHABLE,
@@ -109,6 +110,8 @@ type SubmitOutcome =
   | {kind: 'alreadyLanded'; signature: string; slot: number | null}
   /** R1: the look-up could not be answered — nothing was signed; keep watching and ask again */
   | {kind: 'lookupUnknown'}
+  /** N1: the user left with Done — nothing may be signed any more */
+  | {kind: 'stopped'}
   | {kind: 'broadcast'; signature: string; lastValidBlockHeight: number; maybeSent: boolean};
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -170,6 +173,16 @@ export function TransactionStatusScreen({
   const issuedSignatures = useRef<string[]>([]);
   /** True while a submit is in flight — blocks a second Retry from racing it. */
   const submitInFlight = useRef(false);
+  /**
+   * Fix round 3 N1: set by Done / Back-as-Done in ANY state. Done pushes the dashboard and leaves this screen
+   * mounted with its loop running; from then on it may keep watching and adopting, but it never asks the
+   * keychain or broadcasts again — the user was told to check History before sending again.
+   */
+  const signingStopped = useRef(false);
+  const leave = () => {
+    signingStopped.current = true;
+    onDashboard();
+  };
 
   // M1d review M1: once the send is confirmed, the SOURCE account's public data is stale — drop it so the
   // dashboard (mounted under this modal) re-reads at once instead of showing the pre-send figure for up to
@@ -324,6 +337,8 @@ export function TransactionStatusScreen({
         // cleanup sets `cancelled`, but an await already in progress would
         // otherwise still reach sendRawTransaction and move real funds.
         if (cancelled) throw new CancelledError();
+        // N1: checked before the keychain is asked (submitTransparentTransfer reads the seed first)
+        if (signingStopped.current) return {kind: 'stopped'};
 
         submitInFlight.current = true;
         try {
@@ -350,6 +365,14 @@ export function TransactionStatusScreen({
       try {
         const outcome = await attemptSubmit(false);
         if (outcome.kind === 'lookupUnknown') return; // unreachable: lookUpFirst is false
+        if (outcome.kind === 'stopped') {
+          if (!cancelled) {
+            setNotRetryable(true);
+            setErrorMessage(TX_LEFT_NOT_RESENT);
+            setStage('failed');
+          }
+          return;
+        }
         if (outcome.kind === 'alreadyLanded') {
           if (!cancelled) {
             setSignature(outcome.signature);
@@ -449,6 +472,15 @@ export function TransactionStatusScreen({
                   // R1: could not ask whether the expired attempt landed — sign nothing; ask again next check
                   attempt--;
                   throw new LookupPending();
+                }
+                if (outcome.kind === 'stopped') {
+                  // N1: the user left — the expired attempt did not land and nothing is sent again from here
+                  if (!cancelled) {
+                    setNotRetryable(true);
+                    setErrorMessage(TX_LEFT_NOT_RESENT);
+                    setStage('failed');
+                  }
+                  return;
                 }
                 if (outcome.kind === 'alreadyLanded') {
                   if (!cancelled) {
@@ -562,13 +594,13 @@ export function TransactionStatusScreen({
         return true;
       }
       if (backIsDone) {
-        onDashboard();
+        leave();
         return true;
       }
       return false;
     });
     return () => sub.remove();
-  }, [backBlocked, backIsDone, onDashboard]);
+  }, [backBlocked, backIsDone, onDashboard]); // eslint-disable-line react-hooks/exhaustive-deps -- leave() only wraps onDashboard
 
   // ── Copy helper ────────────────────────────────────────────────────────────
   const handleCopySig = () => {
@@ -692,7 +724,7 @@ export function TransactionStatusScreen({
                 label="Done"
                 variant="primary"
                 testID="tx-status-done"
-                onPress={onDashboard}
+                onPress={leave}
               />
             </View>
           </View>
@@ -715,12 +747,12 @@ export function TransactionStatusScreen({
               label="Done"
               variant="secondary"
               testID="tx-status-done"
-              onPress={onDashboard}
+              onPress={leave}
             />
           </>
         ) : stage === 'unreachable' ? (
           /* Rm1: only Done — the watched transaction may still land, so nothing here sends it again */
-          <Button label="Done" variant="primary" testID="tx-status-done" onPress={onDashboard} />
+          <Button label="Done" variant="primary" testID="tx-status-done" onPress={leave} />
         ) : (
           /* stuck */
           <>
@@ -738,7 +770,7 @@ export function TransactionStatusScreen({
               label="Done"
               variant="primary"
               testID="tx-status-done"
-              onPress={onDashboard}
+              onPress={leave}
             />
           </>
         )}
