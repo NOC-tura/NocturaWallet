@@ -20,7 +20,8 @@ import {usePresaleStore} from '../../store/zustand/presaleStore';
 import {useReferralCaptureStore} from '../../store/zustand/referralCaptureStore';
 import {useResolvedPrices} from '../../hooks/useResolvedPrices';
 import {PRESALE_STAGE_PRICES} from '../../constants/presale';
-import {CancelledError} from '../../modules/solana/landedSignature';
+import {CancelledError, LandedLookupUnavailableError} from '../../modules/solana/landedSignature';
+import {TX_LOOKUP_UNAVAILABLE} from '../../copy/sendFee';
 import {
   estimateNocForSol,
   estimateNocForUsd,
@@ -223,7 +224,9 @@ export function PresaleBuyStatusScreen({
           getConnection!(),
           issuedSignatures.current,
         );
-        if (landed) return {kind: 'alreadyLanded' as const, landed};
+        if (landed.kind === 'landed') return {kind: 'alreadyLanded' as const, landed};
+        // fix round 2 R1: an earlier buy that could not be asked about may still land — buy nothing
+        if (landed.kind === 'unknown') throw new LandedLookupUnavailableError(TX_LOOKUP_UNAVAILABLE);
 
         if (cancelled) throw new CancelledError();
         submitInFlight.current = true;
@@ -323,6 +326,12 @@ export function PresaleBuyStatusScreen({
                   resubmitResult = outcome.sent;
                 } catch (e) {
                   if (cancelled || e instanceof CancelledError) return;
+                  // R1: could not ask whether the expired attempt landed — sign nothing, keep watching and ask
+                  // again at the next expiry check (the 90 s "stuck" state offers Done meanwhile)
+                  if (e instanceof LandedLookupUnavailableError) {
+                    attempt--;
+                    continue;
+                  }
                   setErrorMessage(e instanceof Error ? e.message : 'Transaction failed');
                   setStage('failed');
                   return;

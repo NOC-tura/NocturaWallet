@@ -3,6 +3,7 @@ import {
   MAX_COMPUTE_UNITS,
   MAX_PRIORITY_FEE_LAMPORTS,
   estimatePriorityFee,
+  estimatePriorityFees,
 } from '../priorityFee';
 
 function conn(fees: number[]) {
@@ -56,5 +57,13 @@ describe('estimatePriorityFee', () => {
       const lamports = (CEILING[level] * MAX_COMPUTE_UNITS) / 1_000_000;
       expect(lamports).toBeLessThanOrEqual(MAX_PRIORITY_FEE_LAMPORTS);
     }
+  });
+});
+
+describe('estimatePriorityFees, as the app imports it', () => {
+  it('one read, three tiers; floors when the network is quiet', async () => {
+    const c = conn([0, 0, 0]);
+    expect(await estimatePriorityFees(c)).toEqual({normal: 50_000, fast: 150_000, urgent: 500_000});
+    expect((c as unknown as {getRecentPrioritizationFees: jest.Mock}).getRecentPrioritizationFees).toHaveBeenCalledTimes(1);
   });
 });

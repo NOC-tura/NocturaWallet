@@ -15,7 +15,7 @@ export type PriorityLevel = 'normal' | 'fast' | 'urgent';
 const PERCENTILE: Record<PriorityLevel, number> = {normal: 50, fast: 75, urgent: 90};
 /** Minimum micro-lamports/CU per tier — guarantees non-zero priority when the
  *  network is quiet (a 0-fee tx can still be dropped). */
-const FLOOR: Record<PriorityLevel, number> = {
+export const FLOOR: Record<PriorityLevel, number> = {
   normal: 50_000,
   fast: 150_000,
   urgent: 500_000,
@@ -56,6 +56,23 @@ function percentile(sortedAsc: number[], p: number): number {
 }
 
 /**
+ * The RPC is untrusted: non-finite and negative samples are discarded before any percentile.
+ * wholeOnly (the three-tier read) also discards non-integers and anything above 2^53 − 1 (such a sample is
+ * dropped, not clamped to the ceiling). Remove the flag when estimatePriorityFee (singular) is retired.
+ */
+function sortedSamples(recent: {prioritizationFee: number}[], wholeOnly = false): number[] {
+  return recent
+    .map(r => r.prioritizationFee)
+    .filter(f => (wholeOnly ? Number.isSafeInteger(f) : Number.isFinite(f)) && f >= 0)
+    .sort((a, b) => a - b);
+}
+
+/** One tier's price from sorted samples: its percentile, floored and clamped. */
+function priceFor(sortedAsc: number[], level: PriorityLevel): number {
+  return Math.min(Math.max(percentile(sortedAsc, PERCENTILE[level]), FLOOR[level]), CEILING[level]);
+}
+
+/**
  * Compute-unit price (micro-lamports/CU) for a tier: the per-tier percentile of
  * recent prioritization fees, floored to a per-tier minimum and clamped to a
  * per-tier ceiling. Never throws — an RPC failure returns the floor so the send
@@ -64,21 +81,27 @@ function percentile(sortedAsc: number[], p: number): number {
  * The RPC is untrusted: non-finite and negative samples are discarded, and the
  * result is clamped, so no RPC response can inflate the fee without bound.
  */
-export async function estimatePriorityFee(
-  reader: FeeReader,
-  level: PriorityLevel,
-): Promise<number> {
+export async function estimatePriorityFee(reader: FeeReader, level: PriorityLevel): Promise<number> {
   try {
-    const recent = await reader.getRecentPrioritizationFees();
-    const fees = recent
-      .map(r => r.prioritizationFee)
-      .filter(f => Number.isFinite(f) && f >= 0)
-      .sort((a, b) => a - b);
-    const estimate = Math.max(percentile(fees, PERCENTILE[level]), FLOOR[level]);
-    return Math.min(estimate, CEILING[level]);
+    return priceFor(sortedSamples(await reader.getRecentPrioritizationFees()), level);
   } catch (e) {
     // A 403 is terminal (spec §4): the send stops rather than proceeding on the floor.
     if (e instanceof RpcForbidden) throw e;
     return FLOOR[level];
+  }
+}
+
+/**
+ * All three tiers from ONE read, so the tiers a screen shows side by side come from the same
+ * samples. Same percentiles, floor, ceiling and failure behaviour as estimatePriorityFee, but it keeps only
+ * whole-number samples (a fraction would pass the clamp and then be refused by sendFeeFor).
+ */
+export async function estimatePriorityFees(reader: FeeReader): Promise<Record<PriorityLevel, number>> {
+  try {
+    const sorted = sortedSamples(await reader.getRecentPrioritizationFees(), true);
+    return {normal: priceFor(sorted, 'normal'), fast: priceFor(sorted, 'fast'), urgent: priceFor(sorted, 'urgent')};
+  } catch (e) {
+    if (e instanceof RpcForbidden) throw e;
+    return {...FLOOR};
   }
 }

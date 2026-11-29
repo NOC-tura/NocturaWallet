@@ -5,9 +5,14 @@
  * computed by the code under test. Review r1 m8/m9: the seed and the secret are captured where they
  * are made (the real functions, wrapped) and their CONTENTS are checked after the call.
  */
-import {Keypair, PublicKey} from '@solana/web3.js';
+import {ComputeBudgetProgram, Keypair, PublicKey} from '@solana/web3.js';
+import {networkFeeLamports} from '../../../../core/solana/transfer';
+import {SendFeeChangedError, sendFeeFor} from '../sendFee';
+import {usePresaleStore} from '../../../store/zustand/presaleStore';
+import {getTransferMarkupLamports} from '../transactionBuilder';
 import {SendSignerMismatchError, submitTransparentTransfer} from '../sendTransaction';
 import {KeychainManager} from '../../keychain/keychainModule';
+import {SendMaybeSentError, maybeSentOf} from '../landedSignature';
 import {base58} from '@scure/base';
 
 const ABANDON = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -61,6 +66,7 @@ const sol = (account: number, expectedSigner: string) => ({
   priorityFee: 0,
   scheme: {kind: 'slip10' as const, account},
   expectedSigner,
+  expectedMarkupLamports: 0n,
 });
 const TEST_MINT = 'ERkpCFGaoWmeZPhKTUHumrqHTP1QmyHVhMJUnxbRPKCs';
 const spl = (account: number, expectedSigner: string) => ({
@@ -73,6 +79,7 @@ const spl = (account: number, expectedSigner: string) => ({
   priorityFee: 0,
   scheme: {kind: 'slip10' as const, account},
   expectedSigner,
+  expectedMarkupLamports: 0n,
 });
 const allZero = (b: Uint8Array): boolean => b.every(x => x === 0);
 
@@ -140,5 +147,91 @@ describe('review I1: a token sent from a non-main account', () => {
     expect(mint.toBase58()).toBe(TEST_MINT);
     expect(amount).toBe(1_000n);
     expect(mockSendRaw).toHaveBeenCalledTimes(1);
+  });
+});
+
+// send-fee-truth D8: the helper prices exactly the ComputeBudget values the real signer emits — on every branch
+it.each([
+  ['SOL', () => ({...sol(1, A1), priorityFee: 50_000}), {tokenMint: 'native', createAta: false}, 5_050n],
+  ['token', () => ({...spl(1, A1), priorityFee: 50_000}), {tokenMint: TEST_MINT, createAta: false}, 7_000n],
+  ['token + account creation', () => ({...spl(1, A1), createAta: true, priorityFee: 50_000}), {tokenMint: TEST_MINT, createAta: true}, 8_250n],
+] as const)('send-fee-truth D8 (%s): shown network fee = 5 000 + signed price × signed limit', async (_name, params, shape, expected) => {
+  const price = jest.mocked(ComputeBudgetProgram.setComputeUnitPrice);
+  const limit = jest.mocked(ComputeBudgetProgram.setComputeUnitLimit);
+  price.mockClear();
+  limit.mockClear();
+  await submitTransparentTransfer(params());
+  const signedPrice = Number(price.mock.calls[0]![0].microLamports);
+  const signedLimit = limit.mock.calls[0]![0].units;
+  expect(signedPrice).toBe(50_000);
+  const shown = sendFeeFor({...shape, priorityLevel: 'normal', priorityFeeMicroLamports: 50_000, markupLamports: '0', tokenAccountRentLamports: '1488440'});
+  expect(shown.networkLamports).toBe(networkFeeLamports(1, signedPrice, signedLimit));
+  expect(shown.networkLamports).toBe(expected);
+});
+
+describe('send-fee-truth D10 — the signer signs only the Noctura fee the user was shown (owner 2026-11-28)', () => {
+  afterEach(() => usePresaleStore.setState({tgeStatus: 'pre_tge', isZeroFeeEligible: false}));
+
+  it('Review Focus 5: shown 0, charged now > 0 → E_SEND_FEE_CHANGED; nothing built, signed or sent; the key is zero-filled', async () => {
+    usePresaleStore.setState({tgeStatus: 'claimable', isZeroFeeEligible: false});
+    expect(getTransferMarkupLamports()).toBeGreaterThan(0n);
+    await expect(submitTransparentTransfer(sol(1, A1))).rejects.toBeInstanceOf(SendFeeChangedError);
+    await expect(submitTransparentTransfer(spl(1, A1))).rejects.toMatchObject({code: 'E_SEND_FEE_CHANGED'});
+    expect(mockBlockhash).not.toHaveBeenCalled();
+    expect(mockSendRaw).not.toHaveBeenCalled();
+    expect(mockSecrets.every(allZero)).toBe(true);
+  });
+
+  it('the other direction: shown > 0, charged now 0 → refused as well (the shown total would be wrong)', async () => {
+    await expect(submitTransparentTransfer({...sol(1, A1), expectedMarkupLamports: 20_000n})).rejects.toMatchObject({code: 'E_SEND_FEE_CHANGED'});
+    expect(mockSendRaw).not.toHaveBeenCalled();
+  });
+
+  it('review I2: the fee changes WHILE the source account is being resolved → refused; nothing built or sent (the check is after that await)', async () => {
+    mockResolveSource.mockImplementationOnce(async () => {
+      usePresaleStore.setState({tgeStatus: 'claimable', isZeroFeeEligible: false});
+      return null;
+    });
+    await expect(submitTransparentTransfer(spl(1, A1))).rejects.toMatchObject({code: 'E_SEND_FEE_CHANGED'});
+    expect(mockResolveSource).toHaveBeenCalledTimes(1);
+    expect(mockBlockhash).not.toHaveBeenCalled();
+    expect(mockSendRaw).not.toHaveBeenCalled();
+    expect(mockSecrets.every(allZero)).toBe(true);
+  });
+
+  it('positive control: the shown fee is the live one → signed and sent', async () => {
+    usePresaleStore.setState({tgeStatus: 'claimable', isZeroFeeEligible: false});
+    await expect(submitTransparentTransfer({...sol(1, A1), expectedMarkupLamports: getTransferMarkupLamports()})).resolves.toEqual({signature: 'SIG', lastValidBlockHeight: 1});
+    expect(mockSendRaw).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('final batch (b)/Q5 — a broadcast that throws after signing reports the signature it signed', () => {
+  const SIGNED = base58.encode(new Uint8Array(64).fill(0xab)); // the web3.js mock's tx.sign() fills the signature with 0xab
+
+  it('sendRawTransaction throws → SendMaybeSentError with the locally known signature, the blockhash expiry and the RPC error; the key is zero-filled', async () => {
+    const reset = new Error('socket hang up');
+    mockSendRaw.mockRejectedValueOnce(reset);
+    const err: unknown = await submitTransparentTransfer(sol(1, A1)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SendMaybeSentError);
+    expect(err).toMatchObject({code: 'E_SEND_MAYBE_SENT', signature: SIGNED, lastValidBlockHeight: 1, broadcastError: reset});
+    expect(maybeSentOf(err)).toEqual({signature: SIGNED, lastValidBlockHeight: 1});
+    expect(mockSendRaw).toHaveBeenCalledTimes(1);
+    expect(mockSecrets.every(allZero)).toBe(true);
+  });
+
+  it('negative control: a failure BEFORE signing (the blockhash read) is a plain error with no signature — nothing exists that could land', async () => {
+    mockBlockhash.mockRejectedValueOnce(new Error('rpc down'));
+    const err: unknown = await submitTransparentTransfer(sol(1, A1)).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(SendMaybeSentError);
+    expect(maybeSentOf(err)).toBeNull();
+    expect(mockSendRaw).not.toHaveBeenCalled();
+  });
+
+  it('maybeSentOf keys on the code and needs a signature', () => {
+    expect(maybeSentOf(Object.assign(new Error('x'), {code: 'E_SEND_MAYBE_SENT', signature: 'S', lastValidBlockHeight: 9}))).toEqual({signature: 'S', lastValidBlockHeight: 9});
+    expect(maybeSentOf(Object.assign(new Error('x'), {signature: 'S', lastValidBlockHeight: 9}))).toBeNull();
+    expect(maybeSentOf(Object.assign(new Error('x'), {code: 'E_SEND_MAYBE_SENT', signature: '', lastValidBlockHeight: 9}))).toBeNull();
+    expect(maybeSentOf(null)).toBeNull();
   });
 });

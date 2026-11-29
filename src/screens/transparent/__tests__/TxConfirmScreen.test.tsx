@@ -1,6 +1,7 @@
 import React from 'react';
-import {render, fireEvent} from '@testing-library/react-native';
+import {render, fireEvent, waitFor} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
+import type {TransferIntent} from '../../../types/transfer';
 
 // ── Module mocks (jest.mock is hoisted above all imports) ─────────────────────
 
@@ -86,6 +87,7 @@ const intent = {
   decimals: 9,
   priorityLevel: 'normal' as const,
   createAta: false,
+  priorityFeeMicroLamports: 50_000, markupLamports: '0', tokenAccountRentLamports: '1488440',
   from: {scheme: 'slip10:0', address: 'So11111111111111111111111111111111111111112', label: 'Account 1', isMain: true}, // M1d: #20's From row is the intent's source
   sourceBalances: {solBalance: '10000000000', tokenBalances: {}}, // M1d (plan A8): the source's balances (were the walletStore mock's 10 SOL)
   linksAccounts: [], // post-M1d §4: no own-account link in this Send
@@ -142,7 +144,7 @@ it('shows detail rows for network, fee, priority, from, to', () => {
   );
   expect(getByText('Network')).toBeTruthy();
   expect(getByText('Solana mainnet')).toBeTruthy();
-  expect(getByText('Fee')).toBeTruthy();
+  expect(getByText('Network fee')).toBeTruthy(); // final batch (c): was 'Fee' — #20 now says "Network fee" like every other screen
   expect(getByText('Priority')).toBeTruthy();
   expect(getByText('From')).toBeTruthy();
   expect(getByText('To')).toBeTruthy();
@@ -279,4 +281,109 @@ it('M1d review M10: the recipient uses the same 6…6 short form as the From row
   const r = render(withSafeArea(<TxConfirmScreen intent={{...intent, recipient: to}} onBroadcast={jest.fn()} onCancel={jest.fn()} />));
   expect(r.getAllByText(/HAgk14…3DKpqk/).length).toBeGreaterThanOrEqual(1); // the recipient row (the From row is another address)
   expect(r.queryByText(/HAgk14\.\.\./)).toBeNull();
+});
+
+describe('send-fee-truth — #20 and the Unlock modal show the carried fee (owner 2026-11-28)', () => {
+  const NOC = 'B61SyRxF2b8JwSLZHgEUF6rtn6NUikkrK1EMEgP6nhXW';
+  const token = {...intent, tokenMint: NOC, tokenSymbol: 'NOC', amount: '1', sourceBalances: {solBalance: '10000000', tokenBalances: {[NOC]: '900000000000'}}};
+  const show = (i: TransferIntent) => render(withSafeArea(<TxConfirmScreen intent={i} onBroadcast={jest.fn()} onCancel={jest.fn()} />));
+  const navigate = () => (jest.requireMock('@react-navigation/native') as {useNavigation: () => {navigate: jest.Mock}}).useNavigation().navigate;
+  const value = (r: ReturnType<typeof render>, id: string): unknown => r.getByTestId(id).props.children;
+  beforeEach(() => navigate().mockClear());
+
+  it('the on-chain case: Fee 0.000007 SOL, Priority "Normal", no other fee rows', () => {
+    const r = show(token);
+    expect(value(r, 'tx-confirm-fee')).toBe('0.000007 SOL');
+    expect(value(r, 'tx-confirm-priority')).toBe('Normal');
+    expect(r.queryByTestId('tx-confirm-rent')).toBeNull();
+    expect(r.queryByTestId('tx-confirm-markup')).toBeNull();
+  });
+
+  it('createAta from #19 → the 65 000 fee and the carried rent; a carried markup → its row', () => {
+    const r = show({...token, createAta: true, markupLamports: '20000'});
+    expect(value(r, 'tx-confirm-fee')).toBe('0.00000825 SOL');
+    expect(value(r, 'tx-confirm-rent')).toBe('0.00148844 SOL');
+    expect(value(r, 'tx-confirm-markup')).toBe('0.00002 SOL');
+  });
+
+  it('the Unlock modal gets the same network fee (Instant at a congested 5 000 000 → 0.000205 SOL)', async () => {
+    const r = show({...token, priorityLevel: 'urgent' as const, priorityFeeMicroLamports: 5_000_000});
+    expect(value(r, 'tx-confirm-priority')).toBe('Instant');
+    fireEvent.press(r.getByTestId('tx-confirm-send'));
+    await waitFor(() => expect(navigate()).toHaveBeenCalledWith('UnlockSend', expect.objectContaining({networkFee: '0.000205 SOL'})));
+  });
+
+  it('an unusable carried price → the fee reads "—", Send is disabled, the reason is shown', () => {
+    const r = show({...token, priorityFeeMicroLamports: 99_000_000});
+    expect(value(r, 'tx-confirm-fee')).toBe('—');
+    expect(r.getByText(/E_SEND_FEE\)/)).toBeTruthy();
+    expect(r.getByTestId('tx-confirm-send').props.accessibilityState?.disabled).toBe(true);
+  });
+});
+
+describe('final fix batch — #20 Total in SOL (owner 2026-11-29), "Network fee" label, the Unlock sheet\'s rows (Q2)', () => {
+  const NOC = 'B61SyRxF2b8JwSLZHgEUF6rtn6NUikkrK1EMEgP6nhXW';
+  const token = {...intent, tokenMint: NOC, tokenSymbol: 'NOC', amount: '1', sourceBalances: {solBalance: '10000000', tokenBalances: {[NOC]: '900000000000'}}};
+  const show = (i: TransferIntent) => render(withSafeArea(<TxConfirmScreen intent={i} onBroadcast={jest.fn()} onCancel={jest.fn()} />));
+  const navigate = () => (jest.requireMock('@react-navigation/native') as {useNavigation: () => {navigate: jest.Mock}}).useNavigation().navigate;
+  const value = (r: ReturnType<typeof render>, id: string): unknown => r.getByTestId(id).props.children;
+  const unlockParams = async (r: ReturnType<typeof render>): Promise<Record<string, unknown>> => {
+    fireEvent.press(r.getByTestId('tx-confirm-send'));
+    await waitFor(() => expect(navigate()).toHaveBeenCalledWith('UnlockSend', expect.anything()));
+    return navigate().mock.calls.find(c => c[0] === 'UnlockSend')![1] as Record<string, unknown>;
+  };
+  beforeEach(() => navigate().mockClear());
+
+  it('(c) the network-fee row is labelled "Network fee", never "Fee"', () => {
+    const r = show(intent);
+    expect(r.getByText('Network fee')).toBeTruthy();
+    expect(r.queryByText('Fee')).toBeNull();
+  });
+
+  it('SOL: Total = amount + network fee, exact (0.001 + 0.00000505)', () => {
+    const r = show(intent);
+    expect(value(r, 'tx-confirm-total')).toBe('0.00100505 SOL');
+    expect(r.queryByTestId('tx-confirm-total-fees')).toBeNull();
+  });
+
+  it('SOL with a Noctura fee: Total = amount + network fee + Noctura fee (0.001 + 0.00000505 + 0.00002)', () => {
+    const r = show({...intent, markupLamports: '20000'});
+    expect(value(r, 'tx-confirm-total')).toBe('0.00102505 SOL');
+  });
+
+  it('SOL with createAta set: no rent is taken, none is added (the Total is what sendFeeFor charges)', () => {
+    const r = show({...intent, createAta: true});
+    expect(value(r, 'tx-confirm-total')).toBe('0.00100505 SOL');
+  });
+
+  it('token: Total is the token amount; the SOL it takes is its own row — network fee + rent + Noctura fee, never added to the tokens', () => {
+    const r = show({...token, createAta: true, markupLamports: '20000'});
+    expect(value(r, 'tx-confirm-total')).toBe('1 NOC');
+    expect(r.getByText('Total fees (SOL)')).toBeTruthy();
+    expect(value(r, 'tx-confirm-total-fees')).toBe('0.00151669 SOL'); // 8 250 + 1 488 440 + 20 000
+  });
+
+  it('token without account creation or Noctura fee: Total fees = the network fee alone', () => {
+    const r = show(token);
+    expect(value(r, 'tx-confirm-total-fees')).toBe('0.000007 SOL');
+  });
+
+  it('an unusable carried value: the Total reads "—"', () => {
+    const r = show({...intent, priorityFeeMicroLamports: 99_000_000});
+    expect(value(r, 'tx-confirm-total')).toBe('—');
+  });
+
+  it('Q2: the Unlock sheet gets the rent and the Noctura fee when they apply, from the same carried values', async () => {
+    const r = show({...token, createAta: true, markupLamports: '20000'});
+    const p = await unlockParams(r);
+    expect(p).toMatchObject({networkFee: '0.00000825 SOL', recipientAccountRent: '0.00148844 SOL', nocturaFee: '0.00002 SOL'});
+  });
+
+  it('Q2: nothing to add → no rent / Noctura fee params (never a zero row)', async () => {
+    const r = show(token);
+    const p = await unlockParams(r);
+    expect(p.networkFee).toBe('0.000007 SOL');
+    expect(p.recipientAccountRent).toBeUndefined();
+    expect(p.nocturaFee).toBeUndefined();
+  });
 });

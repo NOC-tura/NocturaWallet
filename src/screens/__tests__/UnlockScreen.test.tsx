@@ -106,3 +106,26 @@ describe('UnlockScreen', () => {
     );
   });
 });
+
+describe('send-fee-truth Q2 — the unlock-send sheet lists what the send takes (owner 2026-11-29)', () => {
+  const base = {amount: '1', ticker: 'NOC', recipient: 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk', networkFee: '0.00000825 SOL'};
+  beforeEach(() => mockVerifyPin.mockResolvedValue(false));
+
+  it('rent and Noctura fee given → their rows, labelled as on #20', () => {
+    const r = render(
+      <UnlockScreen onUnlock={jest.fn()} onRestore={jest.fn()} onCancel={jest.fn()} sendIntent={{...base, recipientAccountRent: '0.00148844 SOL', nocturaFee: '0.00002 SOL'}} />,
+    );
+    expect(r.getByTestId('unlock-send-fee').props.children).toBe('0.00000825 SOL');
+    expect(r.getByText('Recipient token account')).toBeTruthy();
+    expect(r.getByTestId('unlock-send-rent').props.children).toBe('0.00148844 SOL');
+    expect(r.getByText('Noctura fee')).toBeTruthy();
+    expect(r.getByTestId('unlock-send-markup').props.children).toBe('0.00002 SOL');
+  });
+
+  it('control: not given → no such rows', () => {
+    const r = render(<UnlockScreen onUnlock={jest.fn()} onRestore={jest.fn()} onCancel={jest.fn()} sendIntent={base} />);
+    expect(r.getByTestId('unlock-send-fee')).toBeTruthy();
+    expect(r.queryByTestId('unlock-send-rent')).toBeNull();
+    expect(r.queryByTestId('unlock-send-markup')).toBeNull();
+  });
+});

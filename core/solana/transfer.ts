@@ -24,9 +24,14 @@ export const TOKEN_ACCOUNT_SIZE = 165;
 
 /**
  * The rent-exempt minimum for a 165-byte token account: (165 + 128 bytes of account overhead) ×
- * 3 480 lamports per byte-year × 2 years = 2 039 280. Fixed, so the cost of creating the
+ * 3 480 lamports per byte-year × 2 years = 2 039 280. Extension (until its follow-up): fixed, so the cost of creating the
  * recipient's token account can be shown before signing without the rent-exemption RPC method,
  * which the coordinator proxy refuses (spec §4).
+ *
+ * An UPPER BOUND, not the live rent: it is the old 3 480-lamport rate, and the network has since cut
+ * rent (mainnet and devnet returned 1 488 440 on 2026-11-28). The mobile Send reads the live figure and
+ * uses this only as the ceiling of the accepted band (src/modules/solana/sendFee.ts); never show it as
+ * what the user pays.
  */
 export const TOKEN_ACCOUNT_RENT_LAMPORTS = 2_039_280n;
 
@@ -35,6 +40,10 @@ export const TOKEN_ACCOUNT_RENT_LAMPORTS = 2_039_280n;
  * A SOL balance may be 0 or at least this — the runtime refuses a transfer that leaves an account
  * (or creates one) in between. The send engine refuses such a send before simulating, and B1b-2's
  * MAX math uses it.
+ *
+ * An UPPER BOUND, not the live rent: the old rate again (the network returned 650 240 on 2026-11-28).
+ * The mobile Send reads the live minimum and uses this only as the ceiling of the accepted band
+ * (src/hooks/useSendFeeQuote.ts).
  */
 export const SYSTEM_ACCOUNT_RENT_LAMPORTS = 890_880n;
 

@@ -6,7 +6,10 @@ import {
   buildSPLTransferInstructions,
   resolveSourceTokenAccount,
   computeUnitLimitFor,
+  getTransferMarkupLamports,
 } from './transactionBuilder';
+import {SendFeeChangedError} from './sendFee';
+import {SendMaybeSentError} from './landedSignature';
 import {KeychainManager} from '../keychain/keychainModule';
 import {mnemonicToSeed} from '../keyDerivation/mnemonicUtils';
 import {
@@ -25,6 +28,8 @@ export type SendTransparentParams =
       scheme: TransparentScheme;
       /** M1d (spec §3.3): the account's address — the key derived from `scheme` must be it, or nothing is signed */
       expectedSigner: string;
+      /** send-fee-truth D10: the Noctura fee the user was shown (the intent's) — a different live fee stops the send */
+      expectedMarkupLamports: bigint;
     }
   | {
       kind: 'spl';
@@ -37,6 +42,8 @@ export type SendTransparentParams =
       scheme: TransparentScheme;
       /** M1d (spec §3.3): the account's address — the key derived from `scheme` must be it, or nothing is signed */
       expectedSigner: string;
+      /** send-fee-truth D10: the Noctura fee the user was shown (the intent's) — a different live fee stops the send */
+      expectedMarkupLamports: bigint;
     };
 
 const keychainManager = new KeychainManager();
@@ -51,9 +58,11 @@ export class SendSignerMismatchError extends Error {
 }
 
 /**
- * Retrieve the seed (biometric / passcode gated), derive the signer with the given scheme, refuse unless it is `expectedSigner` (M1d), build the transfer instructions, sign, and broadcast via sendRawTransaction.
+ * Retrieve the seed (biometric / passcode gated), derive the signer with the given scheme, refuse unless it is `expectedSigner` (M1d) and the live Noctura fee is `expectedMarkupLamports`, build the transfer instructions, sign, and broadcast via sendRawTransaction.
  *
- * Returns the signature without waiting for confirmation. The 64-byte secret key
+ * Returns the signature without waiting for confirmation. A broadcast that throws after signing throws
+ * SendMaybeSentError carrying the signature and lastValidBlockHeight (the transaction may still land).
+ * The 64-byte secret key
  * is zeroized in a finally block so it never outlives the broadcast.
  */
 export async function submitTransparentTransfer(
@@ -94,6 +103,13 @@ export async function submitTransparentTransfer(
           undefined
         : undefined;
 
+    // send-fee-truth D10 (owner 2026-11-28): the builders below read the Noctura fee from the fee store.
+    // It is compared with the fee the user was shown HERE, with no await between this line and the
+    // build, so both read the same store state. A difference signs nothing: the user starts again.
+    if (getTransferMarkupLamports() !== params.expectedMarkupLamports) {
+      throw new SendFeeChangedError();
+    }
+
     const instructions =
       params.kind === 'sol'
         ? buildTransferInstructions({
@@ -123,10 +139,25 @@ export async function submitTransparentTransfer(
     }).compileToV0Message();
     const tx = new VersionedTransaction(message);
     tx.sign([signer]);
-    const signature = await connection.sendRawTransaction(tx.serialize(), {
-      skipPreflight: true,
-      maxRetries: 0,
-    });
+    const raw = tx.serialize();
+    // final batch (b)/Q5: from here the transaction exists and can land. Its signature is known locally (the
+    // fee payer's signature IS the transaction id), so a broadcast that throws — possibly after the RPC
+    // accepted it — reports it: the caller watches it instead of signing a second transaction.
+    const signedSignature = base58.encode(tx.signatures[0]);
+    let signature: string;
+    try {
+      signature = await connection.sendRawTransaction(raw, {
+        skipPreflight: true,
+        maxRetries: 0,
+      });
+    } catch (e) {
+      // Rm3 (deliberate): EVERY rejection is treated as maybe-sent — also a 429 or a "malformed" refusal the
+      // RPC gave before accepting anything. The error does not reliably say whether the node forwarded the
+      // transaction (a proxy can time out after it did), so the conservative reading is the only safe one:
+      // the user may wait out the blockhash (about a minute) for a transaction that was never accepted, but
+      // a second transaction is never signed while the first could still land.
+      throw new SendMaybeSentError(signedSignature, lastValidBlockHeight, e);
+    }
     return {signature, lastValidBlockHeight};
   } finally {
     zeroize(seed);

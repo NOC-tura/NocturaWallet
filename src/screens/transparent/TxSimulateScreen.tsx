@@ -10,13 +10,14 @@ import {
 } from 'lucide-react-native';
 import {PublicKey} from '@solana/web3.js';
 import {Text, Button, Card} from '../../components/ui';
-import {parseTokenAmount, formatTokenAmount} from '../../utils/parseTokenAmount';
-import {fromLine} from '../../copy/accounts';
+import {parseTokenAmount} from '../../utils/parseTokenAmount';
+import {fromLine, VALUE_UNKNOWN} from '../../copy/accounts';
+import {SendFeeError, sendComputeUnitLimit, sendFeeFor} from '../../modules/solana/sendFee';
+import {FEE_NOTE_ACCOUNT_EXISTS, FEE_NOTE_ACCOUNT_NEW, FEE_ROW_MARKUP, FEE_ROW_RENT, TIER_LABEL, solAmount} from '../../copy/sendFee';
 import {shortAccountAddress} from '../../modules/accounts/accountList';
 import {cn} from '../../utils/cn';
 import type {TransferIntent} from '../../types/transfer';
 import type {TransferCheck} from '../../modules/solana/simulationChecks';
-import {computeUnitLimitFor} from '../../modules/solana/transactionBuilder';
 import {CHAIN} from '../../constants/chain';
 
 // ── Lazy imports — wrapped in try/catch so Jest/stub envs don't crash ────────
@@ -39,9 +40,6 @@ let resolveCreateAta:
 let resolveSourceTokenAccount:
   | typeof import('../../modules/solana/transactionBuilder').resolveSourceTokenAccount
   | null = null;
-let estimatePriorityFee:
-  | typeof import('../../modules/solana/priorityFee').estimatePriorityFee
-  | null = null;
 // Derived from the real function rather than hand-written, so a signature
 // change is a type error here instead of a silent drift. The hand-written
 // 1-arg version is why this screen never passed the instructions.
@@ -62,33 +60,64 @@ try {
   resolveSourceTokenAccount = require('../../modules/solana/transactionBuilder').resolveSourceTokenAccount;
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   deriveTransferChecks = require('../../modules/solana/simulationChecks').deriveTransferChecks;
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  estimatePriorityFee = require('../../modules/solana/priorityFee').estimatePriorityFee;
 } catch {
   // Modules unavailable in test/stub environment — no-op
 }
 
-// ── Fee constants (lamports) ─────────────────────────────────────────────────
-const BASE_FEE_LAMPORTS = 5_000n;
-const PRIORITY_FEE_LAMPORTS: Record<'normal' | 'fast' | 'urgent', bigint> = {
-  normal: 0n,
-  fast: 15_000n,
-  urgent: 50_000n,
-};
 const SOL_DECIMALS = 9;
 
 // ── State machine ────────────────────────────────────────────────────────────
 interface DeltaInfo {
   sending: string;
+  /** the whole network fee (5 000 + priority) — the figure #20, the Unlock modal and #21 repeat */
   fee: string;
-  priority: string;
+  /** rent of the recipient's new token account; null unless this Send creates it */
+  rent: string | null;
+  /** the Noctura fee; null when none is charged (never a zero-value line) */
+  markup: string | null;
   after: string;
+  /** M5: set when #19's account read differs from #12's — the fee is not the one the previous screen showed */
+  note: string | null;
+}
+
+/**
+ * send-fee-truth: the delta card of THIS transaction — the carried price, markup and rent, and the limit of
+ * the createAta value #19 hands on. Throws SendFeeError for an unusable carried value. "After" is the
+ * source's SOL after the amount (SOL only), the network fee, the rent and the markup; a result below zero
+ * (a balance read on #12 that no longer covers it) is unknown, not "0".
+ */
+function deltaFor(intent: TransferIntent, createAta: boolean): DeltaInfo {
+  const fee = sendFeeFor({...intent, createAta});
+  let after = VALUE_UNKNOWN;
+  try {
+    const sent = intent.tokenMint === 'native' ? parseTokenAmount(intent.amount, SOL_DECIMALS) : 0n;
+    const left = BigInt(intent.sourceBalances.solBalance) - sent - fee.totalLamports;
+    if (left >= 0n) after = solAmount(left);
+  } catch {
+    after = VALUE_UNKNOWN;
+  }
+  return {
+    sending: `${intent.amount} ${intent.tokenSymbol}`,
+    fee: solAmount(fee.networkLamports),
+    rent: fee.rentLamports > 0n ? solAmount(fee.rentLamports) : null,
+    markup: fee.markupLamports > 0n ? solAmount(fee.markupLamports) : null,
+    after,
+    note: intent.tokenMint === 'native' || createAta === intent.createAta ? null : createAta ? FEE_NOTE_ACCOUNT_NEW : FEE_NOTE_ACCOUNT_EXISTS,
+  };
 }
 
 type SimState =
   | 'simulating'
-  | {kind: 'ready'; checks: TransferCheck[]; delta: DeltaInfo}
-  | {kind: 'failed'; reason: string};
+  /** createAta: the value the delta was priced with — the one #20 receives (priced and handed on together) */
+  | {kind: 'ready'; checks: TransferCheck[]; delta: DeltaInfo; createAta: boolean}
+  /** feeInvalid (m3): a carried fee value is unusable — Retry repeats it and #20 refuses it, so only Cancel is offered */
+  | {kind: 'failed'; reason: string; feeInvalid?: boolean};
+
+/** m3: the failed state of an error — a SendFeeError (keyed on its code) is the fee-invalid one */
+function failedFor(err: unknown): SimState {
+  const feeInvalid = err instanceof SendFeeError || (typeof err === 'object' && err !== null && (err as {code?: unknown}).code === 'E_SEND_FEE');
+  return {kind: 'failed', reason: err instanceof Error ? err.message : 'Simulation failed', feeInvalid};
+}
 
 // ── Props ────────────────────────────────────────────────────────────────────
 interface TxSimulateScreenProps {
@@ -100,7 +129,6 @@ interface TxSimulateScreenProps {
 export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScreenProps) {
   // M1d (spec §3.3, plan A8): the sender and its balance are the intent's source, captured at #12
   const publicKey = intent.from.address;
-  const solBalance = intent.sourceBalances.solBalance;
 
   const [simState, setSimState] = useState<SimState>('simulating');
   const [retryCount, setRetryCount] = useState(0);
@@ -114,17 +142,6 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
   const accentText =
     intent.mode === 'shielded' ? 'text-accent-shielded' : 'text-accent-transparent';
 
-  // The priority fee is NOT derived from a local table any more. The send path
-  // uses estimatePriorityFee (per-tier floors + ceilings, live network data),
-  // so a table here simulated a different transaction than the one submitted —
-  // and, with no compute-unit limit passed at all, could never surface the
-  // ComputationalBudgetExceeded class this screen exists to catch. Resolved
-  // inside the effect below, from the same function the send calls.
-  //
-  // This value is DISPLAY ONLY — the per-tier lamport figure the design's fee
-  // row shows. It is deliberately not used to build the transaction.
-  const priorityLamports = PRIORITY_FEE_LAMPORTS[intent.priorityLevel];
-
   // ── Run-simulation effect (on mount + retry) ──────────────────────────────
   useEffect(() => {
     let cancelled = false;
@@ -137,7 +154,6 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
       const _buildTransferTx = buildTransferTx;
       const _buildSPLTransferTx = buildSPLTransferTx;
       const _deriveTransferChecks = deriveTransferChecks;
-      const _estimatePriorityFee = estimatePriorityFee;
 
       const modulesLoaded =
         !!_getConnection &&
@@ -179,9 +195,8 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
                 new PublicKey(intent.tokenMint),
               );
             } catch {
-              // RPC blip — keep the optimistic intent.createAta; the simulation
-              // below will surface any resulting problem.
-              effectiveCreateAta = intent.createAta;
+              // RPC failure — effectiveCreateAta stays #12's own read (intent.createAta); the
+              // simulation below surfaces any resulting problem.
             }
             if (cancelled) return;
             setResolvedCreateAta(effectiveCreateAta);
@@ -206,14 +221,11 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
             if (cancelled) return;
           }
 
-          // Same estimator and same CU budget as submitTransparentTransfer.
-          const priorityFee = _estimatePriorityFee
-            ? await _estimatePriorityFee(connection, intent.priorityLevel)
-            : 0;
-          if (cancelled) return;
-          const computeUnitLimit = isSpl
-            ? computeUnitLimitFor({kind: 'spl', createAta: effectiveCreateAta})
-            : computeUnitLimitFor({kind: 'sol'});
+          // send-fee-truth: the price is the one #12 read and the user saw — never estimated again here.
+          // deltaFor validates the carried values (SendFeeError → the failed state below) BEFORE anything is built.
+          const delta = deltaFor(intent, effectiveCreateAta);
+          const priorityFee = intent.priorityFeeMicroLamports;
+          const computeUnitLimit = sendComputeUnitLimit({tokenMint: intent.tokenMint, createAta: effectiveCreateAta});
 
           const tx = isSpl
             ? await _buildSPLTransferTx({
@@ -257,47 +269,7 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
             const checks = await _deriveTransferChecks(recipientPk, inspectable);
             if (cancelled) return;
 
-            // Compute balance delta strings
-            const isSolTransfer = intent.tokenMint === 'native';
-            // Fix #3: always use SOL_DECIMALS for the native transfer amount so
-            // the "After" figure is correct regardless of what intent.decimals says.
-            const amountLamports = isSolTransfer
-              ? parseTokenAmount(intent.amount, SOL_DECIMALS)
-              : parseTokenAmount(intent.amount, intent.decimals);
-
-            // Fix #4: sending string is identical for SOL and SPL — collapse.
-            const sendingStr = `${intent.amount} ${intent.tokenSymbol}`;
-
-            const feeStr = formatTokenAmount(BASE_FEE_LAMPORTS, SOL_DECIMALS) + ' SOL';
-            const priorityStr =
-              priorityLamports === 0n
-                ? '0 SOL'
-                : formatTokenAmount(priorityLamports, SOL_DECIMALS) + ' SOL';
-
-            // After = solBalance − (sol amount if native) − BASE_FEE − priorityFee
-            let solBalanceBn: bigint;
-            try {
-              solBalanceBn = BigInt(solBalance);
-            } catch {
-              solBalanceBn = 0n;
-            }
-            const solSpent = isSolTransfer ? amountLamports : 0n;
-            const afterLamports = solBalanceBn - solSpent - BASE_FEE_LAMPORTS - priorityLamports;
-            const afterStr =
-              afterLamports >= 0n
-                ? formatTokenAmount(afterLamports, SOL_DECIMALS) + ' SOL'
-                : '0 SOL';
-
-            setSimState({
-              kind: 'ready',
-              checks,
-              delta: {
-                sending: sendingStr,
-                fee: feeStr,
-                priority: priorityStr,
-                after: afterStr,
-              },
-            });
+            setSimState({kind: 'ready', checks, delta, createAta: effectiveCreateAta});
           } else {
             if (cancelled) return;
             const reason =
@@ -306,48 +278,18 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
           }
         } catch (err) {
           if (cancelled) return;
-          const reason = err instanceof Error ? err.message : 'Simulation failed';
-          setSimState({kind: 'failed', reason});
+          setSimState(failedFor(err));
         }
       } else {
         // Modules absent (test/stub env only) — set ready with best-effort delta.
         // NOTE: this branch is intentionally unreachable in production because the
         // modulesLoaded && !publicKey guard above handles an empty source address.
         if (cancelled) return;
-        let solBalanceBn: bigint;
         try {
-          solBalanceBn = BigInt(solBalance);
-        } catch {
-          solBalanceBn = 0n;
+          setSimState({kind: 'ready', checks: [], delta: deltaFor(intent, intent.createAta), createAta: intent.createAta});
+        } catch (err) {
+          setSimState(failedFor(err));
         }
-        const isSolTransfer = intent.tokenMint === 'native';
-        let amountLamports = 0n;
-        try {
-          // Fix #3: use SOL_DECIMALS for native so the "After" figure is correct.
-          amountLamports = isSolTransfer
-            ? parseTokenAmount(intent.amount, SOL_DECIMALS)
-            : parseTokenAmount(intent.amount, intent.decimals);
-        } catch {
-          amountLamports = 0n;
-        }
-        const solSpent = isSolTransfer ? amountLamports : 0n;
-        const afterLamports = solBalanceBn - solSpent - BASE_FEE_LAMPORTS - priorityLamports;
-        setSimState({
-          kind: 'ready',
-          checks: [],
-          delta: {
-            sending: `${intent.amount} ${intent.tokenSymbol}`,
-            fee: formatTokenAmount(BASE_FEE_LAMPORTS, SOL_DECIMALS) + ' SOL',
-            priority:
-              priorityLamports === 0n
-                ? '0 SOL'
-                : formatTokenAmount(priorityLamports, SOL_DECIMALS) + ' SOL',
-            after:
-              afterLamports >= 0n
-                ? formatTokenAmount(afterLamports, SOL_DECIMALS) + ' SOL'
-                : '0 SOL',
-          },
-        });
       }
     };
 
@@ -364,8 +306,10 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
   const handleContinue = () => {
     const now = Date.now();
     if (now - lastTapRef.current < 500) return;
+    // carried Minor (d): stamp only a tap that advances — a tap refused by the state check must not swallow the next one
+    if (typeof simState !== 'object' || simState.kind !== 'ready') return;
     lastTapRef.current = now;
-    onContinue({...intent, createAta: resolvedCreateAta});
+    onContinue({...intent, createAta: simState.createAta});
   };
 
   const handleContinueAnyway = () => {
@@ -383,6 +327,14 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
   };
 
   const isSimulating = simState === 'simulating';
+  // m2: #19's account read differed from #12's — the fee #20 will show is not #12's, so say so in the failed state too
+  // ("Continue anyway" hands on resolvedCreateAta). Not for an unusable fee: there is no fee to compare.
+  const failedNote =
+    typeof simState === 'object' && simState.kind === 'failed' && !simState.feeInvalid && intent.tokenMint !== 'native' && resolvedCreateAta !== intent.createAta
+      ? resolvedCreateAta
+        ? FEE_NOTE_ACCOUNT_NEW
+        : FEE_NOTE_ACCOUNT_EXISTS
+      : null;
 
   // ── Eyebrow text ──────────────────────────────────────────────────────────
   const eyebrowContent = (() => {
@@ -523,16 +475,31 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
                 Balance delta
               </Text>
               <DeltaRow label="Sending" value={`− ${simState.delta.sending}`} negative />
-              <DeltaRow label="Network fee" value={`− ${simState.delta.fee}`} negative />
-              <DeltaRow label="Priority" value={`− ${simState.delta.priority}`} negative />
+              <DeltaRow label="Network fee" value={`− ${simState.delta.fee}`} negative testID="tx-simulate-fee" />
+              <DeltaRow label="Priority" value={TIER_LABEL[intent.priorityLevel]} testID="tx-simulate-priority" />
+              {simState.delta.rent !== null ? (
+                <DeltaRow label={FEE_ROW_RENT} value={`− ${simState.delta.rent}`} negative testID="tx-simulate-rent" />
+              ) : null}
+              {simState.delta.markup !== null ? (
+                <DeltaRow label={FEE_ROW_MARKUP} value={`− ${simState.delta.markup}`} negative testID="tx-simulate-markup" />
+              ) : null}
+              {simState.delta.note !== null ? (
+                <Text variant="caption" className="text-warning mt-1" testID="tx-simulate-fee-note">
+                  {simState.delta.note}
+                </Text>
+              ) : null}
               {/* Divider */}
               <View className="border-t border-bg-surface-3 my-2" />
-              <DeltaRow label="After" value={simState.delta.after} positive />
+              <DeltaRow label="After" value={simState.delta.after} positive testID="tx-simulate-after" />
             </Card>
           </>
         ) : typeof simState === 'object' && simState.kind === 'failed' ? (
-          /* No extra cards in failed state — sticky bar below handles CTAs */
-          null
+          /* No cards in the failed state — the sticky bar below handles CTAs; m2: the fee-differs note when it applies */
+          failedNote !== null ? (
+            <Text variant="caption" className="text-warning" testID="tx-simulate-fee-note">
+              {failedNote}
+            </Text>
+          ) : null
         ) : null}
       </ScrollView>
 
@@ -567,6 +534,9 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
             </Pressable>
             <Button label="Cancel" variant="tertiary" onPress={onCancel} testID="tx-simulate-cancel" />
           </>
+        ) : typeof simState === 'object' && simState.kind === 'failed' && simState.feeInvalid ? (
+          /* m3: an unusable carried fee — Retry would repeat it and #20 would refuse it: only Cancel */
+          <Button label="Cancel" variant="primary" onPress={onCancel} testID="tx-simulate-cancel" />
         ) : typeof simState === 'object' && simState.kind === 'failed' ? (
           <>
             <Button
@@ -656,16 +626,17 @@ interface DeltaRowProps {
   value: string;
   negative?: boolean;
   positive?: boolean;
+  testID?: string;
 }
 
-function DeltaRow({label, value, negative, positive}: DeltaRowProps) {
+function DeltaRow({label, value, negative, positive, testID}: DeltaRowProps) {
   const valueClass = negative ? 'text-danger' : positive ? 'text-success' : 'text-fg-primary';
   return (
     <View className="flex-row items-center justify-between py-1">
       <Text variant="body-sm" className="text-fg-secondary">
         {label}
       </Text>
-      <Text variant="body-sm" numeral className={cn('font-geist-semibold', valueClass)}>
+      <Text variant="body-sm" numeral className={cn('font-geist-semibold', valueClass)} testID={testID}>
         {value}
       </Text>
     </View>

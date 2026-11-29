@@ -10,6 +10,10 @@ export type RootStackParamList = {
     ticker: string;
     recipient: string;
     networkFee?: string;
+    /** send-fee-truth Q2: pre-formatted rent of the recipient's new token account — only when this Send creates it */
+    recipientAccountRent?: string;
+    /** send-fee-truth Q2: pre-formatted Noctura fee — only when one is charged */
+    nocturaFee?: string;
   };
   Onboarding: undefined;
   MainTabs: undefined;

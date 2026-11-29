@@ -120,6 +120,8 @@ function UnlockSendScreenNav() {
   const ticker = typeof raw.ticker === 'string' ? raw.ticker : 'SOL';
   const recipient = typeof raw.recipient === 'string' ? raw.recipient : '';
   const networkFee = typeof raw.networkFee === 'string' ? raw.networkFee : undefined;
+  const recipientAccountRent = typeof raw.recipientAccountRent === 'string' ? raw.recipientAccountRent : undefined;
+  const nocturaFee = typeof raw.nocturaFee === 'string' ? raw.nocturaFee : undefined;
 
   return (
     <UnlockScreen
@@ -135,7 +137,7 @@ function UnlockSendScreenNav() {
         cancelAuth();
         navigation.replace('Onboarding');
       }}
-      sendIntent={{amount, ticker, recipient, networkFee}}
+      sendIntent={{amount, ticker, recipient, networkFee, recipientAccountRent, nocturaFee}}
     />
   );
 }
@@ -746,7 +748,8 @@ function SendStack() {
       />
       <SendNav.Screen name="TxSimulate" component={TxSimulateScreenNav} />
       <SendNav.Screen name="TxConfirm" component={TxConfirmScreenNav} />
-      <SendNav.Screen name="TransactionStatus" component={TransactionStatusScreenNav} />
+      {/* fix round 2: no swipe-back off #21 — the screen handles hardware Back itself (it may be mid-send) */}
+      <SendNav.Screen name="TransactionStatus" component={TransactionStatusScreenNav} options={{gestureEnabled: false}} />
       <SendNav.Screen name="TransactionDetail" component={TransactionDetailScreenNav} />
     </SendNav.Navigator>
   );

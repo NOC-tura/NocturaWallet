@@ -17,7 +17,6 @@ jest.mock('../../../modules/solana/simulation', () => ({simulateTransaction: jes
 jest.mock('../../../modules/solana/connection', () => ({getConnection: jest.fn(() => ({}))}));
 jest.mock('../../../modules/solana/transactionBuilder', () => ({
   buildTransferTx: jest.fn().mockResolvedValue({}),
-  getTransferMarkupLamports: jest.requireActual('../../../modules/solana/transactionBuilder').getTransferMarkupLamports,
 }));
 
 const MAIN = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk';
@@ -31,6 +30,21 @@ jest.mock('../../../hooks/useSelectedAccount', () => ({
 }));
 const mockForceSync = jest.fn(() => Promise.resolve({success: false, partial: false, timestamp: 1}));
 jest.mock('../../../modules/backgroundSync/backgroundSyncModule', () => ({forceSync: () => mockForceSync()}));
+
+// send-fee-truth: #12's one read — ready at the floors with the chain's rent minimums unless a test says otherwise
+const READY_QUOTE = {status: 'ready', prices: {normal: 50_000, fast: 150_000, urgent: 500_000}, rent: {account: 650_240, tokenAccount: 1_488_440}, createAta: false};
+const mockQuote: {current: unknown} = {current: READY_QUOTE};
+const mockQuoteRetry = jest.fn();
+const mockQuoteArgs = jest.fn((_mint: string, _recipient: string | null) => undefined);
+jest.mock('../../../hooks/useSendFeeQuote', () => ({
+  useSendFeeQuote: (mint: string, recipient: string | null) => {
+    mockQuoteArgs(mint, recipient);
+    return {quote: mockQuote.current, retry: mockQuoteRetry};
+  },
+}));
+// the Noctura fee #12 shows and hands on (the hook's own test covers the store subscription)
+const mockMarkup = {current: 0n};
+jest.mock('../../../hooks/useTransferMarkupLamports', () => ({useTransferMarkupLamports: () => mockMarkup.current}));
 
 import {SendScreen} from '../SendScreen';
 

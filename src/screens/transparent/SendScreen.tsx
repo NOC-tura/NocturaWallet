@@ -26,7 +26,6 @@ import Clipboard from '@react-native-clipboard/clipboard';
 import {Text} from '../../components/ui';
 import {TokenLogo} from '../../components/TokenLogo';
 import {validateRecipientInput} from '../../utils/validateAddress';
-import {getTransferMarkupLamports} from '../../modules/solana/transactionBuilder';
 import {parseTokenAmount, formatTokenAmount} from '../../utils/parseTokenAmount';
 import {useAccountList, useRefreshAccounts, useSelectedAccount} from '../../hooks/useSelectedAccount';
 import {NO_PUBLIC_DATA, useAccountPublicData} from '../../hooks/useAccountPublicData';
@@ -41,49 +40,20 @@ import type {RootStackParamList} from '../../types/navigation';
 import {NOC_MINT, NOC_DECIMALS} from '../../constants/programs';
 import {cn} from '../../utils/cn';
 import {TokenPickerSheet} from '../../components/TokenPickerSheet';
+import {useSendFeeQuote} from '../../hooks/useSendFeeQuote';
+import {useTransferMarkupLamports} from '../../hooks/useTransferMarkupLamports';
+import {sendFeeFor, type SendFee} from '../../modules/solana/sendFee';
+import {FEE_ESTIMATING, FEE_NEEDS_RECIPIENT, FEE_RETRY, FEE_ROW_MARKUP, FEE_ROW_RENT, SEND_SHORT_FEE_UNKNOWN, TIER_LABEL, belowMinimumLine, feeShortLine, solAmount} from '../../copy/sendFee';
+import type {PriorityLevel} from '../../../core/solana/priorityFee';
 
-// ── Fee constants (lamports) ────────────────────────────────────────────────
-//
-// Solana fee model:
-//   • Base transaction fee = 5,000 lamports per signature (fixed network fee)
-//   • Priority fee = `compute_unit_price (µLamports) × compute_units_used`,
-//     converted to lamports (÷ 1,000,000). Optional, paid to the leader to
-//     boost ordering during congestion.
-//   • Rent (account creation) = separate, calculated per-account by runtime.
-//
-// Priority tiers below are tuned for typical non-congested mainnet conditions
-// using the standard 200,000 CU compute budget:
-//
-//   normal  → 0 µLamports/CU       → 0 priority fee (base only)
-//   fast    → ~75,000 µLamports/CU → ~15,000 lamports = 0.000015 SOL
-//   urgent  → ~250,000 µLamports/CU → ~50,000 lamports = 0.00005 SOL
-//
-// These match Phantom/Solflare default tiers + the design baseline values
-// in /home/user/Downloads/index.html §s12 (Normal "base fee" · Fast +0.000015
-// SOL · Instant +0.00005 SOL). Real-time priority fee estimation via
-// `getPriorityFee()` RPC should land here in a follow-up for adaptive pricing.
-//
-// The Noctura markup is NOT hardcoded here. It comes from
-// getTransferMarkupLamports(), the same call the instruction builders use, so
-// the fee shown, the MAX amount, and the instructions actually signed can never
-// disagree. Pre-TGE the fee engine waives it (0n), which matches the design's
-// send screen (#12) showing only a "Network fee" line.
-const BASE_FEE_LAMPORTS = 5_000n;
-
-const PRIORITY_FEE_LAMPORTS: Record<PriorityLevel, bigint> = {
-  normal: 0n,
-  fast: 15_000n,
-  urgent: 50_000n,
-};
-
-function getTotalNetworkFee(level: PriorityLevel): bigint {
-  return BASE_FEE_LAMPORTS + PRIORITY_FEE_LAMPORTS[level] + getTransferMarkupLamports();
-}
+// send-fee-truth (owner 2026-11-28): no fee table here. Each speed's price and the chain's rent minimums are
+// read once when #12 opens (useSendFeeQuote); the fee is sendFeeFor(…) — the arithmetic of the transaction
+// that is signed — and the chosen price, the Noctura fee shown and the rent read travel in the intent.
+// A figure that is not known yet is "—", never a number.
+const SPEEDS: readonly PriorityLevel[] = ['normal', 'fast', 'urgent'];
 
 const SOL_DECIMALS = 9;
 const SOL_MINT = 'native';
-
-type PriorityLevel = 'normal' | 'fast' | 'urgent';
 
 interface TokenInfo {
   mint: string;
@@ -111,6 +81,7 @@ export interface SendScreenProps {
  *   - idle (empty form)
  *   - invalid-recipient (red border + helper)
  *   - insufficient-balance (red amount + helper)
+ *   - fee-estimating / fee-unavailable / fee-needs-recipient / fee-short / below-minimum (send-fee-truth)
  *
  * Deferred (separate migrations):
  *   - Shielded variant (#12.2 — privacy meter + ZK fee row)
@@ -214,6 +185,7 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
   const [suggestions, setSuggestions] = useState<Contact[]>([]);
   const [selectedMint, setSelectedMint] = useState(initialMint ?? SOL_MINT);
   const [amount, setAmount] = useState('');
+  const [amountIsMax, setAmountIsMax] = useState(false);
   const [priorityLevel, setPriorityLevel] = useState<PriorityLevel>('normal');
   const [pickerVisible, setPickerVisible] = useState(false);
 
@@ -247,25 +219,105 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
     const v = validateRecipientInput(recipient);
     return v.type === 'solana' || v.type === 'solana_pay' ? (v.address ?? null) : null;
   }, [recipient]);
+  const {quote, retry: retryQuote} = useSendFeeQuote(selectedMint, recipientAddress);
+  const markupLamports = useTransferMarkupLamports();
+  const quotePrices = quote.status === 'ready' ? quote.prices : null;
+  const quoteCreateAta = quote.status === 'ready' ? quote.createAta : false;
+  // R2: null only on a SOL send whose token-rent read was unusable — it is never used there, and travels as '0'
+  const tokenAccountRent = quote.status === 'ready' ? String(quote.rent.tokenAccount ?? 0) : '0';
+  const minimumBalance = quote.status === 'ready' ? BigInt(quote.rent.account) : null;
+  // every speed's fee for THIS token and recipient; null while an input is unknown or a value is unusable
+  const tierFees = useMemo<Record<PriorityLevel, SendFee> | null>(() => {
+    if (quotePrices === null) return null;
+    const one = (level: PriorityLevel): SendFee =>
+      sendFeeFor({
+        tokenMint: selectedMint,
+        createAta: quoteCreateAta,
+        priorityLevel: level,
+        priorityFeeMicroLamports: quotePrices[level],
+        markupLamports: markupLamports.toString(),
+        tokenAccountRentLamports: tokenAccountRent,
+      });
+    try {
+      return {normal: one('normal'), fast: one('fast'), urgent: one('urgent')};
+    } catch {
+      return null; // SendFeeError: shown as unavailable below
+    }
+  }, [quotePrices, tokenAccountRent, quoteCreateAta, selectedMint, markupLamports]);
+  const selectedFee = tierFees !== null ? tierFees[priorityLevel] : null;
+  // the price that goes into the intent — null exactly when selectedFee is
+  const reviewPrice = quotePrices !== null ? quotePrices[priorityLevel] : null;
   const linkWarn =
     source !== null && accountList !== null && linkingWarningApplies(accountList.seed, source.address, recipientAddress);
   const handleAmountChange = useCallback((text: string) => {
+    setAmountIsMax(false);
     setAmount(text);
     setLinkAck(false);
   }, []);
 
+  // ── What this Send leaves in SOL (send-fee-truth D13) ───────────────────────────────────────────
+  const parsedAmount = useMemo<bigint | null>(() => {
+    if (!amount.trim()) return null;
+    try {
+      const parsed = parseTokenAmount(amount, selectedToken.decimals);
+      return parsed > 0n ? parsed : null;
+    } catch {
+      return null;
+    }
+  }, [amount, selectedToken.decimals]);
+  const solBalanceLamports = useMemo<bigint>(() => {
+    try {
+      return BigInt(solBalance);
+    } catch {
+      return 0n;
+    }
+  }, [solBalance]);
+  const isSolSend = selectedMint === SOL_MINT;
+  // review 2A I1: computed only from a balance that was actually read, and only from the fee that will be signed
+  const known = publicReady && parsedAmount !== null;
+  const solLeft = known && selectedFee !== null ? solBalanceLamports - (isSolSend ? parsedAmount : 0n) - selectedFee.totalLamports : null;
+  const tokenShortBy = known && !isSolSend && parsedAmount > selectedBalance ? parsedAmount - selectedBalance : 0n;
+  // SOL: short of amount + the exact total; with the fee still unknown, short of the amount alone
+  const solShortBy = !known || !isSolSend ? 0n : solLeft !== null ? (solLeft < 0n ? -solLeft : 0n) : parsedAmount > selectedBalance ? parsedAmount - selectedBalance : 0n;
+  const shortBy = isSolSend ? solShortBy : tokenShortBy;
+  const insufficientBalance = shortBy > 0n;
+  // a token send that the token balance covers and the SOL balance does not (M7)
+  const feeShortBy = !isSolSend && tokenShortBy === 0n && solLeft !== null && solLeft < 0n ? -solLeft : 0n;
+  // the network refuses a send that takes a rent-exempt account to 1…(minimum − 1) lamports; an account
+  // already under the minimum may keep spending down
+  const belowMinimum =
+    solLeft !== null && minimumBalance !== null && solLeft > 0n && solLeft < minimumBalance && solBalanceLamports >= minimumBalance;
+
+  // the SOL amount MAX means right now: everything but the exact total; null while it cannot be known
+  const maxSolAmount = isSolSend && publicReady && selectedFee !== null ? selectedBalance - selectedFee.totalLamports : null;
+
   const handleMaxAmount = useCallback(() => {
     // review 2A I1: an unknown balance (loading, failed) never fills the amount with a made-up 0
     if (!publicReady) return;
-    setLinkAck(false);
     if (selectedMint === SOL_MINT) {
-      const available = selectedBalance - getTotalNetworkFee(priorityLevel);
-      const safeAmount = available > 0n ? available : 0n;
-      setAmount(formatTokenAmount(safeAmount, SOL_DECIMALS));
+      // send-fee-truth: MAX is computed only from the fee that will be signed — unknown fee, no MAX
+      if (maxSolAmount === null) return;
+      setLinkAck(false);
+      setAmountIsMax(true);
+      setAmount(formatTokenAmount(maxSolAmount > 0n ? maxSolAmount : 0n, SOL_DECIMALS));
     } else {
+      setLinkAck(false);
+      setAmountIsMax(false);
       setAmount(formatTokenAmount(selectedBalance, selectedToken.decimals));
     }
-  }, [publicReady, selectedMint, selectedBalance, selectedToken.decimals, priorityLevel]);
+  }, [publicReady, selectedMint, selectedBalance, selectedToken.decimals, maxSolAmount]);
+
+  // D12 (owner 2026-11-28): after MAX the amount follows the exact total — a speed change, a markup change
+  // or a new balance recomputes it, so MAX never leaves a remainder the network refuses. A manual edit,
+  // a token change or a Pay-URI amount ends it.
+  useEffect(() => {
+    if (!amountIsMax || maxSolAmount === null) return;
+    const next = formatTokenAmount(maxSolAmount > 0n ? maxSolAmount : 0n, SOL_DECIMALS);
+    if (next !== amount) {
+      setAmount(next);
+      setLinkAck(false); // review r1 m5: a changed amount needs its own second tap
+    }
+  }, [amountIsMax, maxSolAmount, amount]);
 
   const handleRecipientChange = useCallback(
     (text: string) => {
@@ -308,7 +360,10 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
       if (result.type === 'solana_pay' && result.address) {
         setLinkAck(false);
         setRecipient(result.address);
-        if (result.amount) setAmount(result.amount);
+        if (result.amount) {
+          setAmountIsMax(false);
+          setAmount(result.amount);
+        }
       }
     }
   }, [recipient]);
@@ -342,62 +397,22 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
     }
   }, [rootNav, handleRecipientChange]);
 
-  // Insufficient balance check
-  const insufficientBalance = useMemo(() => {
-    // review 2A I1: "short by" is computed only from a balance that was actually read
-    if (!publicReady || !amount.trim()) return false;
-    try {
-      const parsed = parseTokenAmount(amount, selectedToken.decimals);
-      if (parsed <= 0n) return false;
-      if (selectedMint === SOL_MINT) {
-        return parsed + getTotalNetworkFee(priorityLevel) > selectedBalance;
-      }
-      return parsed > selectedBalance;
-    } catch {
-      return false;
-    }
-  }, [publicReady, amount, selectedToken.decimals, selectedMint, selectedBalance, priorityLevel]);
-
-  const shortBy = useMemo<bigint>(() => {
-    if (!insufficientBalance) return 0n;
-    try {
-      const parsed = parseTokenAmount(amount, selectedToken.decimals);
-      const needed =
-        selectedMint === SOL_MINT
-          ? parsed + getTotalNetworkFee(priorityLevel)
-          : parsed;
-      return needed - selectedBalance;
-    } catch {
-      return 0n;
-    }
-  }, [amount, insufficientBalance, selectedMint, selectedToken.decimals, selectedBalance, priorityLevel]);
-
   const canReview = useMemo(() => {
-    if (source === null || !publicReady) return false;
-    if (!recipient.trim() || !amount.trim()) return false;
-    if (insufficientBalance) return false;
+    if (source === null || !publicReady || selectedFee === null) return false;
+    if (!recipient.trim() || parsedAmount === null) return false;
+    if (insufficientBalance || feeShortBy > 0n || belowMinimum) return false;
     const validation = validateRecipientInput(recipient);
-    if (
-      validation.type === 'invalid' ||
-      validation.type === 'non_solana' ||
-      validation.type === 'shielded'
-    ) {
-      return false;
-    }
-    try {
-      const parsed = parseTokenAmount(amount, selectedToken.decimals);
-      if (parsed <= 0n) return false;
-    } catch {
+    if (validation.type === 'invalid' || validation.type === 'non_solana' || validation.type === 'shielded') {
       return false;
     }
     return true;
-  }, [source, publicReady, recipient, amount, selectedToken.decimals, insufficientBalance]);
+  }, [source, publicReady, selectedFee, recipient, parsedAmount, insufficientBalance, feeShortBy, belowMinimum]);
 
   const handleReview = useCallback(() => {
     const now = Date.now();
     if (now - lastTapRef.current < 500) return;
     lastTapRef.current = now;
-    if (!canReview || source === null) return;
+    if (!canReview || source === null || reviewPrice === null) return;
     // M1d (spec §4.4): the first tap only acknowledges the warning; the second one goes on to #19
     if (linkWarn && !linkAck) {
       setLinkAck(true);
@@ -415,18 +430,19 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
       tokenSymbol: selectedToken.symbol,
       decimals: selectedToken.decimals,
       priorityLevel,
-      createAta: selectedMint !== SOL_MINT,
+      // send-fee-truth: read when #12 opened and shown above — #19 simulates with them, #21 signs with them
+      priorityFeeMicroLamports: reviewPrice,
+      markupLamports: markupLamports.toString(),
+      tokenAccountRentLamports: tokenAccountRent,
+      createAta: selectedMint !== SOL_MINT && quoteCreateAta,
       from: {scheme: source.scheme, address: source.address, label: source.label, isMain: source.isMain},
       sourceBalances: {solBalance, tokenBalances},
       // post-M1d §4: the accounts this Send links, from the same registry read that showed the warning
       linksAccounts: accountList !== null ? linkedParticipants(accountList.seed, source.address, recipientAddress) : [],
     });
-  }, [canReview, linkWarn, linkAck, source, recipient, amount, selectedMint, selectedToken.symbol, selectedToken.decimals, priorityLevel, onReview, solBalance, tokenBalances, accountList, recipientAddress]);
+  }, [canReview, linkWarn, linkAck, source, recipient, amount, selectedMint, selectedToken.symbol, selectedToken.decimals, priorityLevel, onReview, solBalance, tokenBalances, accountList, recipientAddress, reviewPrice, tokenAccountRent, markupLamports, quoteCreateAta]);
 
-  const networkFeeDisplay = useMemo(() => {
-    const feeSOL = formatTokenAmount(getTotalNetworkFee(priorityLevel), SOL_DECIMALS);
-    return `${feeSOL} SOL`;
-  }, [priorityLevel]);
+  const maxEnabled = publicReady && !(isSolSend && maxSolAmount === null);
 
   const validation = recipient ? validateRecipientInput(recipient) : null;
   const validRecipient =
@@ -628,14 +644,14 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
                 />
                 <Pressable
                   onPress={handleMaxAmount}
-                  disabled={!publicReady}
+                  disabled={!maxEnabled}
                   accessibilityRole="button"
                   accessibilityLabel="Max"
-                  accessibilityState={{disabled: !publicReady}}
+                  accessibilityState={{disabled: !maxEnabled}}
                   testID="max-button"
                   className={cn(
                     'px-3 py-1.5 rounded-pill bg-accent-transparent-tint active:opacity-80',
-                    !publicReady && 'opacity-40', // review 2A re-review m1: a disabled MAX looks disabled
+                    !maxEnabled && 'opacity-40', // review 2A re-review m1: a disabled MAX looks disabled
                   )}>
                   <Text
                     variant="overline"
@@ -675,11 +691,34 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
             {insufficientBalance ? (
               <View className="flex-row items-center gap-2 mt-2">
                 <AlertTriangle size={12} color="#FF5C6A" strokeWidth={2} />
-                <Text variant="caption" className="text-danger flex-1">
-                  Insufficient balance — short by{' '}
-                  <Text variant="caption" numeral className="text-danger">
-                    {formatTokenAmount(shortBy, selectedToken.decimals)} {selectedToken.symbol}
+                {isSolSend && selectedFee === null ? (
+                  // the fee is unknown: amount − balance would understate the shortfall by the fee — no figure
+                  <Text variant="caption" className="text-danger flex-1" testID="send-short-no-figure">
+                    {SEND_SHORT_FEE_UNKNOWN}
                   </Text>
+                ) : (
+                  <Text variant="caption" className="text-danger flex-1">
+                    Insufficient balance — short by{' '}
+                    <Text variant="caption" numeral className="text-danger">
+                      {formatTokenAmount(shortBy, selectedToken.decimals)} {selectedToken.symbol}
+                    </Text>
+                  </Text>
+                )}
+              </View>
+            ) : null}
+            {feeShortBy > 0n ? (
+              <View className="flex-row items-center gap-2 mt-2">
+                <AlertTriangle size={12} color="#FF5C6A" strokeWidth={2} />
+                <Text variant="caption" className="text-danger flex-1" testID="send-fee-short">
+                  {feeShortLine(feeShortBy)}
+                </Text>
+              </View>
+            ) : null}
+            {belowMinimum && solLeft !== null && minimumBalance !== null ? (
+              <View className="flex-row items-start gap-2 mt-2">
+                <AlertTriangle size={12} color="#FF5C6A" strokeWidth={2} />
+                <Text variant="caption" className="text-danger flex-1" testID="send-below-minimum">
+                  {belowMinimumLine(solLeft, minimumBalance, isSolSend)}
                 </Text>
               </View>
             ) : null}
@@ -688,58 +727,63 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
           {/* Priority chips */}
           <View className="mb-4">
             <Text variant="overline" className="mb-2">
-              Speed · priority fee
+              Speed · network fee
             </Text>
             <View className="flex-row gap-2">
-              <PriorityChip
-                level="normal"
-                label="Normal"
-                eta="~30 s"
-                delta="base fee"
-                active={priorityLevel === 'normal'}
-                onPress={() => setPriorityLevel('normal')}
-              />
-              <PriorityChip
-                level="fast"
-                label="Fast"
-                eta="~10 s"
-                delta="+0.000015 SOL"
-                active={priorityLevel === 'fast'}
-                onPress={() => setPriorityLevel('fast')}
-              />
-              <PriorityChip
-                level="urgent"
-                label="Instant"
-                eta="~3 s"
-                delta="+0.00005 SOL"
-                active={priorityLevel === 'urgent'}
-                onPress={() => setPriorityLevel('urgent')}
-              />
+              {SPEEDS.map(level => (
+                <PriorityChip
+                  key={level}
+                  level={level}
+                  label={TIER_LABEL[level]}
+                  fee={tierFees !== null ? solAmount(tierFees[level].networkLamports) : VALUE_UNKNOWN}
+                  active={priorityLevel === level}
+                  onPress={() => setPriorityLevel(level)}
+                />
+              ))}
             </View>
           </View>
 
-          {/* Fee row */}
+          {/* Fee card — send-fee-truth: only figures that will be signed or charged; otherwise a state, never a number */}
           <View className="rounded-md bg-bg-surface-1 border border-bg-surface-3 p-4 gap-2 mb-4">
             <View className="flex-row items-center justify-between">
               <Text variant="body-sm" className="text-fg-secondary">
                 Network fee
               </Text>
-              <Text variant="body-sm" numeral className="text-fg-primary">
-                {networkFeeDisplay}
+              <Text variant="body-sm" numeral className="text-fg-primary" testID="send-fee-network">
+                {selectedFee !== null ? solAmount(selectedFee.networkLamports) : quote.status === 'loading' ? FEE_ESTIMATING : VALUE_UNKNOWN}
               </Text>
             </View>
-            <View className="flex-row items-center justify-between">
-              <Text variant="body-sm" className="text-fg-tertiary">
-                Priority
+            {selectedFee !== null && selectedFee.rentLamports > 0n ? (
+              <View className="flex-row items-center justify-between">
+                <Text variant="body-sm" className="text-fg-secondary">
+                  {FEE_ROW_RENT}
+                </Text>
+                <Text variant="body-sm" numeral className="text-fg-primary" testID="send-fee-rent">
+                  {solAmount(selectedFee.rentLamports)}
+                </Text>
+              </View>
+            ) : null}
+            {selectedFee !== null && selectedFee.markupLamports > 0n ? (
+              <View className="flex-row items-center justify-between">
+                <Text variant="body-sm" className="text-fg-secondary">
+                  {FEE_ROW_MARKUP}
+                </Text>
+                <Text variant="body-sm" numeral className="text-fg-primary" testID="send-fee-markup">
+                  {solAmount(selectedFee.markupLamports)}
+                </Text>
+              </View>
+            ) : null}
+            {quote.status === 'needs-recipient' && !recipientError ? (
+              <Text variant="caption" className="text-fg-tertiary" testID="send-fee-note">
+                {FEE_NEEDS_RECIPIENT}
               </Text>
-              <Text variant="body-sm" className="text-fg-secondary">
-                {priorityLevel === 'normal'
-                  ? 'Normal · base fee'
-                  : priorityLevel === 'fast'
-                  ? 'Fast · +0.000015 SOL'
-                  : 'Instant · +0.00005 SOL'}
-              </Text>
-            </View>
+            ) : quote.status === 'error' || (quote.status === 'ready' && selectedFee === null) ? (
+              <Pressable onPress={retryQuote} accessibilityRole="button" testID="send-fee-retry" hitSlop={8}>
+                <Text variant="caption" className="text-fg-secondary">
+                  {FEE_RETRY}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         </ScrollView>
 
@@ -788,6 +832,7 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
         onSelect={mint => {
           setSelectedMint(mint);
           setAmount('');
+          setAmountIsMax(false);
           setLinkAck(false);
           setPickerVisible(false);
         }}
@@ -802,18 +847,19 @@ export function SendScreen({onReview, onBack, initialMint}: SendScreenProps) {
 interface PriorityChipProps {
   level: PriorityLevel;
   label: string;
-  eta: string;
-  delta: string;
+  fee: string;
   active: boolean;
   onPress: () => void;
 }
 
-function PriorityChip({label, eta, delta, active, onPress}: PriorityChipProps) {
+function PriorityChip({level, label, fee, active, onPress}: PriorityChipProps) {
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="radio"
       accessibilityState={{selected: active}}
+      accessibilityLabel={fee === VALUE_UNKNOWN ? label : `${label}, network fee ${fee}`}
+      testID={`send-chip-${level}`}
       className={cn(
         'flex-1 rounded-md p-3 border items-center gap-1',
         active
@@ -828,11 +874,8 @@ function PriorityChip({label, eta, delta, active, onPress}: PriorityChipProps) {
         )}>
         {label}
       </Text>
-      <Text variant="caption" numeral className="text-fg-tertiary">
-        {eta}
-      </Text>
-      <Text variant="caption" numeral className="text-fg-tertiary">
-        {delta}
+      <Text variant="caption" numeral className="text-fg-tertiary" testID={`send-chip-fee-${level}`}>
+        {fee}
       </Text>
     </Pressable>
   );
