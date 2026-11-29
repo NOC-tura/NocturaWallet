@@ -151,6 +151,11 @@ export async function submitTransparentTransfer(
         maxRetries: 0,
       });
     } catch (e) {
+      // Rm3 (deliberate): EVERY rejection is treated as maybe-sent — also a 429 or a "malformed" refusal the
+      // RPC gave before accepting anything. The error does not reliably say whether the node forwarded the
+      // transaction (a proxy can time out after it did), so the conservative reading is the only safe one:
+      // the user may wait out the blockhash (about a minute) for a transaction that was never accepted, but
+      // a second transaction is never signed while the first could still land.
       throw new SendMaybeSentError(signedSignature, lastValidBlockHeight, e);
     }
     return {signature, lastValidBlockHeight};

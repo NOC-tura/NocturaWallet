@@ -65,3 +65,26 @@ export const TX_MAYBE_SENT_CTA = 'Checking…';
 export const TX_MAYBE_SENT_CAPTION = "Don't close the app · this takes up to about a minute";
 /** #21 Q5: that signature's blockhash expired and it did not land — now, and only now, a Retry may sign again */
 export const TX_MAYBE_SENT_EXPIRED = 'It did not reach the network in time and can no longer arrive. No funds were sent. Tap Retry to send it again.';
+
+/**
+ * Fix round 2 R1: a Retry / resubmit asked whether an earlier attempt landed and the network could not
+ * answer. Nothing new was signed; the earlier one may still arrive — so no "No funds were sent" here.
+ */
+export const TX_LOOKUP_UNAVAILABLE = 'Could not check whether the earlier attempt arrived — nothing new was signed. Try again in a moment.';
+
+/** Fix round 2 Rm2: #21 on a Retry, while an earlier attempt WAS issued — never "Nothing has been sent yet" */
+export const TX_RESENDING = 'Sending again…';
+export const TX_RESENDING_SUB = 'An earlier attempt was sent. It is checked first, so the same payment is never sent twice.';
+/** Fix round 2 R1: the title of #21's failed state when a Retry's look-up could not be answered */
+export const TX_LOOKUP_UNAVAILABLE_TITLE = 'Could not check yet';
+
+/**
+ * Fix round 2 Rm1: #21 could not get any usable answer from the network for UNREACHABLE_DONE_MS. The watched
+ * transaction may still land, so it is never sent again from here; only Done is offered.
+ */
+export const TX_UNREACHABLE = "Can't reach the network";
+export const TX_UNREACHABLE_SUB = 'This transaction may still arrive. Check History before sending again.';
+
+/** Fix round 2 (item 3): hardware / gesture Back while #21 is preparing, sending or checking */
+export const TX_BACK_BLOCKED_TITLE = 'Sending in progress';
+export const TX_BACK_BLOCKED_BODY = 'Stay on this screen until the result is shown. Leaving now could let the same payment be sent twice.';

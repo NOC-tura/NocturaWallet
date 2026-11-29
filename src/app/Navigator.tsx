@@ -748,7 +748,8 @@ function SendStack() {
       />
       <SendNav.Screen name="TxSimulate" component={TxSimulateScreenNav} />
       <SendNav.Screen name="TxConfirm" component={TxConfirmScreenNav} />
-      <SendNav.Screen name="TransactionStatus" component={TransactionStatusScreenNav} />
+      {/* fix round 2: no swipe-back off #21 — the screen handles hardware Back itself (it may be mid-send) */}
+      <SendNav.Screen name="TransactionStatus" component={TransactionStatusScreenNav} options={{gestureEnabled: false}} />
       <SendNav.Screen name="TransactionDetail" component={TransactionDetailScreenNav} />
     </SendNav.Navigator>
   );

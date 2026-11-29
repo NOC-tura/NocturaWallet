@@ -1,5 +1,5 @@
 import React from 'react';
-import {render, waitFor, fireEvent} from '@testing-library/react-native';
+import {render, waitFor, fireEvent, act} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
 
 // ── Module mocks (jest.mock is hoisted above all imports) ─────────────────────
@@ -734,6 +734,160 @@ describe('final fix batch — fees of every landed attempt, a broadcast that thr
       .slice(before)
       .filter(x => x.sig === 'S1' && x.at < secondSubmitAt);
     expect(lookupsBeforeResend).toHaveLength(1);
+    r.unmount();
+  });
+});
+
+describe('fix round 2 — a look-up that could not be answered never signs; Back is blocked mid-send; Done when unreachable', () => {
+  const NOC = 'B61SyRxF2b8JwSLZHgEUF6rtn6NUikkrK1EMEgP6nhXW';
+  const TO = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk';
+  const token = {...intent, recipient: TO, tokenMint: NOC, tokenSymbol: 'NOC', amount: '1'};
+  const LANDED_FAILED = {value: {confirmationStatus: 'confirmed', slot: 9, err: {InstructionError: [1, 'Custom']}}};
+  const {SendMaybeSentError} = jest.requireActual('../../../modules/solana/landedSignature') as typeof import('../../../modules/solana/landedSignature');
+  const {BackHandler, Alert} = jest.requireActual('react-native') as typeof import('react-native');
+  const rpcDown = async () => {
+    throw new Error('rpc down');
+  };
+  let backHandlers: Array<() => boolean | null | undefined> = [];
+  let addListener: jest.SpyInstance;
+  let alertSpy: jest.SpyInstance;
+  let nowSpy: jest.SpyInstance | null = null;
+  beforeEach(() => {
+    mockLiveMarkup.current = 0n;
+    // an unused *Once value from an earlier test would otherwise be this test's first submit
+    mockSubmit.mockReset().mockResolvedValue({signature: 'S', lastValidBlockHeight: 1000});
+    backHandlers = [];
+    addListener = jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_e, h) => {
+      backHandlers.push(h);
+      return {remove: () => (backHandlers = backHandlers.filter(x => x !== h))};
+    });
+    alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    addListener.mockRestore();
+    alertSpy.mockRestore();
+    nowSpy?.mockRestore();
+    nowSpy = null;
+  });
+  const pressBack = () => backHandlers[backHandlers.length - 1]!();
+  const show = (i: TransferIntent, onDashboard = jest.fn()) => render(withSafeArea(<TransactionStatusScreen intent={i} onDashboard={onDashboard} onViewDetails={jest.fn()} />));
+
+  it("R1 (the reviewer's probe): broadcast throws after signing, every status read rejects, the block height answers past expiry → no \"No funds were sent\", no Retry, no second submit; still checking", async () => {
+    mockSubmit.mockRejectedValueOnce(new SendMaybeSentError('S1', 10, new Error('socket hang up')));
+    mockGetSignatureStatus.mockImplementation(rpcDown);
+    mockGetBlockHeight.mockResolvedValue(100);
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    await waitFor(() => expect(mockGetBlockHeight.mock.calls.length).toBeGreaterThanOrEqual(2), {timeout: 15_000}); // two expiry checks (~10 s)
+    expect(r.queryByText(/No funds were sent/)).toBeNull();
+    expect(r.queryByText(/can no longer arrive/)).toBeNull();
+    expect(r.queryByTestId('tx-status-retry')).toBeNull();
+    expect(r.getByText('May have been sent — checking')).toBeTruthy();
+    expect(mockSubmit).toHaveBeenCalledTimes(1);
+    // the look-up asked again on the second check (it keeps asking)
+    expect(mockGetSignatureStatus.mock.calls.filter(c => c[1]?.searchTransactionHistory === true).length).toBeGreaterThanOrEqual(2);
+    r.unmount();
+  }, 30_000);
+
+  it('R1: the broadcasting path — an expired attempt whose look-up cannot be answered is NOT resubmitted', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 10}).mockResolvedValueOnce({signature: 'S2', lastValidBlockHeight: 1000});
+    // the poll's cache read answers "not seen"; the look-up (history search) cannot be answered
+    mockGetSignatureStatus.mockImplementation(async (_sig: string, cfg?: {searchTransactionHistory?: boolean}) => {
+      if (cfg?.searchTransactionHistory) throw new Error('rpc down');
+      return {value: null};
+    });
+    mockGetBlockHeight.mockResolvedValue(100);
+    const r = show(token);
+    await waitFor(() => expect(mockGetBlockHeight.mock.calls.length).toBeGreaterThanOrEqual(2), {timeout: 15_000});
+    expect(mockSubmit).toHaveBeenCalledTimes(1);
+    expect(r.queryByText('Transaction failed')).toBeNull();
+    expect(r.getByText('Broadcasting transaction…')).toBeTruthy();
+    r.unmount();
+  }, 30_000);
+
+  it('R1: a Retry whose look-up cannot be answered signs nothing — "Could not check yet"; once it can be answered (not landed), the Retry signs', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 1000}).mockResolvedValueOnce({signature: 'S2', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockResolvedValue(LANDED_FAILED);
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('Transaction failed')).toBeTruthy());
+    mockGetSignatureStatus.mockImplementation(rpcDown);
+    fireEvent.press(r.getByTestId('tx-status-retry'));
+    await waitFor(() => expect(r.getByText('Could not check yet')).toBeTruthy());
+    expect(r.getByText(/nothing new was signed/)).toBeTruthy();
+    expect(r.queryByText(/No funds were sent/)).toBeNull();
+    expect(mockSubmit).toHaveBeenCalledTimes(1);
+    // positive control: the network answers (S1 landed and failed: none) → this Retry signs
+    mockGetSignatureStatus.mockResolvedValue(LANDED_FAILED);
+    fireEvent.press(r.getByTestId('tx-status-retry'));
+    await waitFor(() => expect(mockSubmit).toHaveBeenCalledTimes(2));
+    r.unmount();
+  });
+
+  it('Rm1: no usable answer for UNREACHABLE_DONE_MS → "Can\'t reach the network", only Done, never re-sent; Back is Done', async () => {
+    mockSubmit.mockRejectedValueOnce(new SendMaybeSentError('S1', 10, new Error('timeout')));
+    mockGetSignatureStatus.mockImplementation(rpcDown);
+    mockGetBlockHeight.mockImplementation(rpcDown);
+    const onDashboard = jest.fn();
+    const r = show(token, onDashboard);
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(r.queryByTestId('tx-status-done')).toBeNull();
+    // the wall clock jumps past the bound (real timers keep running; only Date.now is moved)
+    const realNow = Date.now.bind(Date);
+    nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + 121_000);
+    await waitFor(() => expect(r.getByText("Can't reach the network")).toBeTruthy(), {timeout: 5_000});
+    expect(r.getByText('This transaction may still arrive. Check History before sending again.')).toBeTruthy();
+    expect(r.getByTestId('tx-status-done')).toBeTruthy();
+    expect(r.queryByTestId('tx-status-retry')).toBeNull();
+    expect(mockSubmit).toHaveBeenCalledTimes(1);
+    expect(pressBack()).toBe(true);
+    expect(onDashboard).toHaveBeenCalledTimes(1);
+    r.unmount();
+  }, 20_000);
+
+  it('item 3: hardware Back while checking is refused (an alert, no navigation)', async () => {
+    mockSubmit.mockRejectedValueOnce(new SendMaybeSentError('S1', 1000, new Error('timeout')));
+    mockGetSignatureStatus.mockResolvedValue({value: null});
+    const onDashboard = jest.fn();
+    const r = show(token, onDashboard);
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(pressBack()).toBe(true);
+    expect(alertSpy).toHaveBeenCalledWith('Sending in progress', expect.stringMatching(/sent twice/));
+    expect(onDashboard).not.toHaveBeenCalled();
+    r.unmount();
+  });
+
+  it('item 3: hardware Back while preparing and while broadcasting is refused', async () => {
+    let release: (v: {signature: string; lastValidBlockHeight: number}) => void = () => undefined;
+    mockSubmit.mockImplementationOnce(() => new Promise(res => (release = res)));
+    mockGetSignatureStatus.mockResolvedValue({value: null});
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('Preparing transaction…')).toBeTruthy());
+    expect(pressBack()).toBe(true);
+    await act(async () => release({signature: 'S1', lastValidBlockHeight: 1000}));
+    await waitFor(() => expect(r.getByText('Broadcasting transaction…')).toBeTruthy());
+    expect(pressBack()).toBe(true);
+    expect(alertSpy).toHaveBeenCalledTimes(2);
+    r.unmount();
+  });
+
+  it('item 3 control: after a confirmed send Back is the navigator\'s (not blocked)', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S', lastValidBlockHeight: 1000});
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('Sent successfully')).toBeTruthy());
+    expect(pressBack()).toBe(false);
+    expect(alertSpy).not.toHaveBeenCalled();
+    r.unmount();
+  });
+
+  it('Rm2: a Retry after an issued attempt says "Sending again…", never "Nothing has been sent yet"', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 1000}).mockImplementationOnce(() => new Promise(() => undefined));
+    mockGetSignatureStatus.mockResolvedValue(LANDED_FAILED);
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('Transaction failed')).toBeTruthy());
+    fireEvent.press(r.getByTestId('tx-status-retry'));
+    await waitFor(() => expect(mockSubmit).toHaveBeenCalledTimes(2));
+    expect(r.getByText('Sending again…')).toBeTruthy();
+    expect(r.queryByText('Nothing has been sent yet')).toBeNull();
     r.unmount();
   });
 });

@@ -1,5 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {
+  Alert,
+  BackHandler,
   View,
   Pressable,
   ActivityIndicator,
@@ -32,6 +34,14 @@ import {
   TX_MAYBE_SENT_CTA,
   TX_MAYBE_SENT_EXPIRED,
   TX_MAYBE_SENT_SUB,
+  TX_BACK_BLOCKED_BODY,
+  TX_BACK_BLOCKED_TITLE,
+  TX_LOOKUP_UNAVAILABLE,
+  TX_LOOKUP_UNAVAILABLE_TITLE,
+  TX_RESENDING,
+  TX_RESENDING_SUB,
+  TX_UNREACHABLE,
+  TX_UNREACHABLE_SUB,
   TX_PREPARING,
   TX_PREPARING_CTA,
   TX_PREPARING_SUB,
@@ -41,12 +51,23 @@ import {
 // ── In-file constants ─────────────────────────────────────────────────────────
 const SOL_DECIMALS = 9;
 const MAX_ATTEMPTS = 3;
+/**
+ * Fix round 2 Rm1: how long #21 waits for ANY usable answer (a block height, and at expiry a look-up that
+ * could be answered) before it offers Done. A blockhash lives 150 blocks — about 60–90 s — and #21 checks
+ * expiry every ~5 s, so a network that answers settles every attempt well inside 120 s; 120 s with no usable
+ * answer means the network cannot be asked, not that it is slow. Done then leaves the transaction watched by
+ * nobody, never re-sent.
+ */
+export const UNREACHABLE_DONE_MS = 120_000;
 
 /**
  * Review m1: refusals made before anything is signed that a Retry would only repeat (the same scheme,
  * the same key, the same carried fee) — #21 offers Done, not Retry, for these.
  */
 const NOT_RETRYABLE_CODES: readonly string[] = ['E_SEND_SCHEME', 'E_SEND_SIGNER_MISMATCH', 'E_SEND_FEE', 'E_SEND_FEE_CHANGED'];
+
+/** R1: internal — a resubmit's look-up could not be answered; the poll keeps watching (never shown, never retried by the user). */
+class LookupPending extends Error {}
 
 /** M1d (re-review n1): keyed on the error's `code`, never on its message text. */
 function isNotRetryable(e: unknown): boolean {
@@ -86,10 +107,15 @@ try {
  */
 type SubmitOutcome =
   | {kind: 'alreadyLanded'; signature: string; slot: number | null}
+  /** R1: the look-up could not be answered — nothing was signed; keep watching and ask again */
+  | {kind: 'lookupUnknown'}
   | {kind: 'broadcast'; signature: string; lastValidBlockHeight: number; maybeSent: boolean};
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-type Stage = 'submitting' | 'broadcasting' | 'checking' | 'success' | 'failed' | 'stuck';
+type Stage = 'submitting' | 'broadcasting' | 'checking' | 'success' | 'failed' | 'stuck' | 'unreachable';
+
+/** Item 3: while these run, Back would drop the watch and let #20 sign a second transaction */
+const IN_FLIGHT: readonly Stage[] = ['submitting', 'broadcasting', 'checking'];
 
 export interface TransactionStatusScreenProps {
   intent: TransferIntent;
@@ -119,6 +145,10 @@ export function TransactionStatusScreen({
   const [slot, setSlot] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [notRetryable, setNotRetryable] = useState(false);
+  /** R1: a Retry's look-up could not be answered — an earlier attempt may still land */
+  const [lookupUnknown, setLookupUnknown] = useState(false);
+  /** Rm2: some attempt of this screen was issued — a later "submitting" is a re-send, not a first send */
+  const [issuedAny, setIssuedAny] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   /**
    * Final batch (a): how many attempts of this screen landed AND failed. Each one was charged its network fee,
@@ -177,6 +207,7 @@ export function TransactionStatusScreen({
       setStage('submitting');
       setErrorMessage(null);
       setNotRetryable(false);
+      setLookupUnknown(false);
 
       // Guard: in stub/test env all required modules may be null — exit gracefully
       if (
@@ -203,10 +234,17 @@ export function TransactionStatusScreen({
         try {
           const landed = await findLandedSignature(getConnection(), issuedSignatures.current);
           if (cancelled) return;
-          if (landed) {
+          if (landed.kind === 'landed') {
             setSignature(landed.signature);
             setSlot(landed.slot);
             setStage('success');
+            return;
+          }
+          // R1: the network could not say whether an earlier attempt landed — sign nothing
+          if (landed.kind === 'unknown') {
+            setLookupUnknown(true);
+            setErrorMessage(TX_LOOKUP_UNAVAILABLE);
+            setStage('failed');
             return;
           }
         } catch (e) {
@@ -273,8 +311,12 @@ export function TransactionStatusScreen({
       const attemptSubmit = async (lookUpFirst: boolean): Promise<SubmitOutcome> => {
         if (lookUpFirst) {
           const landed = await findLandedSignature!(getConnection!(), issuedSignatures.current);
-          if (landed) {
+          if (landed.kind === 'landed') {
             return {kind: 'alreadyLanded', signature: landed.signature, slot: landed.slot};
+          }
+          // R1: only a 'none' allows signing again
+          if (landed.kind === 'unknown') {
+            return {kind: 'lookupUnknown'};
           }
         }
 
@@ -287,6 +329,7 @@ export function TransactionStatusScreen({
         try {
           const sent = await submitTransparentTransfer!(buildParams(carriedPrice));
           issuedSignatures.current.push(sent.signature);
+          setIssuedAny(true);
           return {kind: 'broadcast', ...sent, maybeSent: false};
         } catch (e) {
           // Q5: thrown after signing — the transaction exists and may land. Record it (a later look-up adopts
@@ -294,6 +337,7 @@ export function TransactionStatusScreen({
           const maybe = maybeSentOf(e);
           if (maybe === null) throw e;
           issuedSignatures.current.push(maybe.signature);
+          setIssuedAny(true);
           return {kind: 'broadcast', ...maybe, maybeSent: true};
         } finally {
           submitInFlight.current = false;
@@ -305,6 +349,7 @@ export function TransactionStatusScreen({
 
       try {
         const outcome = await attemptSubmit(false);
+        if (outcome.kind === 'lookupUnknown') return; // unreachable: lookUpFirst is false
         if (outcome.kind === 'alreadyLanded') {
           if (!cancelled) {
             setSignature(outcome.signature);
@@ -332,6 +377,17 @@ export function TransactionStatusScreen({
       let attemptStartMs = Date.now();
       let stuckSet = false;
       let i = 0;
+      // Rm1: the last moment the network gave a usable answer (see UNREACHABLE_DONE_MS)
+      let lastAnswerMs = Date.now();
+      let unreachableSet = false;
+      const watching = (): Stage => (maybeSent ? 'checking' : stuckSet ? 'stuck' : 'broadcasting');
+      const answered = () => {
+        lastAnswerMs = Date.now();
+        if (unreachableSet) {
+          unreachableSet = false;
+          setStage(watching());
+        }
+      };
 
       while (!cancelled) {
         await new Promise(r => setTimeout(r, 500));
@@ -363,70 +419,82 @@ export function TransactionStatusScreen({
         if (i % 10 === 0) {
           try {
             const h = await getConnection!().getBlockHeight();
-            if (!cancelled && h > lastValidBlockHeight && maybeSent) {
-              // Q5: the signature whose broadcast threw can no longer land. One last look (it, or an earlier
-              // attempt, may have landed unseen); then — and only then — the user may Retry.
+            if (!cancelled && h <= lastValidBlockHeight) answered(); // still valid: a usable answer
+            if (!cancelled && h > lastValidBlockHeight && (maybeSent || attempt >= MAX_ATTEMPTS)) {
+              // Q5 / the last attempt: the signature can no longer land. One last look (it, or an earlier
+              // attempt, may have landed unseen); then — and only on a 'none' — the user may Retry.
               const landed = await findLandedSignature!(getConnection!(), issuedSignatures.current);
               if (cancelled) return;
-              if (landed) {
+              if (landed.kind === 'landed') {
                 setSignature(landed.signature);
                 setSlot(landed.slot);
                 setStage('success');
-              } else {
-                setErrorMessage(TX_MAYBE_SENT_EXPIRED);
-                setStage('failed');
+                return;
               }
-              return;
-            }
-            if (!cancelled && h > lastValidBlockHeight) {
-              if (attempt < MAX_ATTEMPTS) {
-                attempt++;
-                let resubmitResult: {signature: string; lastValidBlockHeight: number; maybeSent: boolean};
-                try {
-                  const outcome = await attemptSubmit(true);
-                  if (outcome.kind === 'alreadyLanded') {
-                    if (!cancelled) {
-                      setSignature(outcome.signature);
-                      setSlot(outcome.slot);
-                      setStage('success');
-                    }
-                    return;
-                  }
-                  resubmitResult = outcome;
-                } catch (e) {
-                  if (cancelled || e instanceof CancelledError) return;
-                  setNotRetryable(isNotRetryable(e));
-                  setErrorMessage(e instanceof Error ? e.message : 'Transaction failed');
-                  setStage('failed');
-                  return;
-                }
-                if (cancelled) return;
-                sig = resubmitResult.signature;
-                lastValidBlockHeight = resubmitResult.lastValidBlockHeight;
-                maybeSent = resubmitResult.maybeSent;
-                setSignature(sig);
-                setStage(maybeSent ? 'checking' : 'broadcasting');
-                attemptStartMs = Date.now();
-                stuckSet = false;
-                i = 0;
-                continue;
-              } else {
+              if (landed.kind === 'none') {
                 setErrorMessage(
-                  "Transaction expired — the network didn't include it in time. Tap Retry.",
+                  maybeSent ? TX_MAYBE_SENT_EXPIRED : "Transaction expired — the network didn't include it in time. Tap Retry.",
                 );
                 setStage('failed');
                 return;
               }
+              // R1: could not ask — never "can no longer arrive"; keep watching, ask again at the next check
+            } else if (!cancelled && h > lastValidBlockHeight) {
+              // an earlier attempt left (attempt < MAX_ATTEMPTS): resubmit, after a look-up that must say 'none'
+              attempt++;
+              let resubmitResult: {signature: string; lastValidBlockHeight: number; maybeSent: boolean};
+              try {
+                const outcome = await attemptSubmit(true);
+                if (outcome.kind === 'lookupUnknown') {
+                  // R1: could not ask whether the expired attempt landed — sign nothing; ask again next check
+                  attempt--;
+                  throw new LookupPending();
+                }
+                if (outcome.kind === 'alreadyLanded') {
+                  if (!cancelled) {
+                    setSignature(outcome.signature);
+                    setSlot(outcome.slot);
+                    setStage('success');
+                  }
+                  return;
+                }
+                resubmitResult = outcome;
+              } catch (e) {
+                if (e instanceof LookupPending) throw e; // to the block-height catch: keep watching
+                if (cancelled || e instanceof CancelledError) return;
+                setNotRetryable(isNotRetryable(e));
+                setErrorMessage(e instanceof Error ? e.message : 'Transaction failed');
+                setStage('failed');
+                return;
+              }
+              if (cancelled) return;
+              answered();
+              sig = resubmitResult.signature;
+              lastValidBlockHeight = resubmitResult.lastValidBlockHeight;
+              maybeSent = resubmitResult.maybeSent;
+              setSignature(sig);
+              setStage(maybeSent ? 'checking' : 'broadcasting');
+              attemptStartMs = Date.now();
+              lastAnswerMs = Date.now();
+              stuckSet = false;
+              i = 0;
+              continue;
             }
           } catch {
-            // block-height hiccup — skip this check
+            // block-height hiccup, or a look-up that could not be answered — skip this check
           }
+        }
+
+        // Rm1: no usable answer for UNREACHABLE_DONE_MS → offer Done (never Retry); keep watching meanwhile
+        if (!unreachableSet && Date.now() - lastAnswerMs >= UNREACHABLE_DONE_MS) {
+          unreachableSet = true;
+          setStage('unreachable');
         }
 
         // a maybe-sent attempt keeps its own copy ("checking") until it lands or expires
         if (!stuckSet && !maybeSent && Date.now() - attemptStartMs >= 90_000) {
           stuckSet = true;
-          setStage('stuck');
+          if (!unreachableSet) setStage('stuck');
         }
       }
     };
@@ -469,14 +537,38 @@ export function TransactionStatusScreen({
 
   // ── Per-stage copy ─────────────────────────────────────────────────────────
   const COPY: Record<Stage, {label: string; sub: string; warn?: boolean}> = {
-    submitting:   {label: TX_PREPARING, sub: TX_PREPARING_SUB},
+    // Rm2: "Nothing has been sent yet" only while no attempt was ever issued
+    submitting:   issuedAny ? {label: TX_RESENDING, sub: TX_RESENDING_SUB} : {label: TX_PREPARING, sub: TX_PREPARING_SUB},
     broadcasting: {label: 'Broadcasting transaction…', sub: `Submitted to ${CHAIN.label} · waiting for first confirmation`},
     checking:     {label: TX_MAYBE_SENT, sub: TX_MAYBE_SENT_SUB, warn: true},
+    unreachable:  {label: TX_UNREACHABLE, sub: TX_UNREACHABLE_SUB, warn: true},
     success:      {label: 'Sent successfully', sub: `Confirmed on ${CHAIN.label}`},
-    failed:       {label: 'Transaction failed', sub: errorMessage ?? 'The transaction did not go through.'},
+    failed:       {label: lookupUnknown ? TX_LOOKUP_UNAVAILABLE_TITLE : 'Transaction failed', sub: errorMessage ?? 'The transaction did not go through.'},
     stuck:        {label: 'Taking longer than usual', sub: 'Network is congested · the tx is in the mempool but hasn\'t been included yet', warn: true},
   };
   const copy = COPY[stage];
+
+  // Item 3 (fix round 2): hardware / predictive Back. While #21 prepares, sends or checks, leaving would drop
+  // issuedSignatures and let #20 sign a second transaction — refused. Where an earlier attempt may still land
+  // and Done is offered (slow, network unreachable, a Retry look-up that could not be answered) Back is Done:
+  // to the dashboard, never back to #20. Otherwise the navigator's default. The screen's iOS swipe is off
+  // (Navigator: gestureEnabled false); #21 draws no header back.
+  const backBlocked = IN_FLIGHT.includes(stage);
+  const backIsDone = stage === 'stuck' || stage === 'unreachable' || (stage === 'failed' && lookupUnknown);
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (backBlocked) {
+        Alert.alert(TX_BACK_BLOCKED_TITLE, TX_BACK_BLOCKED_BODY);
+        return true;
+      }
+      if (backIsDone) {
+        onDashboard();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [backBlocked, backIsDone, onDashboard]);
 
   // ── Copy helper ────────────────────────────────────────────────────────────
   const handleCopySig = () => {
@@ -565,7 +657,7 @@ export function TransactionStatusScreen({
 
       {/* Sticky footer */}
       <View className="px-6 pb-2 pt-2 gap-2">
-        {(stage === 'submitting' || stage === 'broadcasting' || stage === 'checking') ? (
+        {IN_FLIGHT.includes(stage) ? (
           <>
             {/* Q5: no Retry while a signed transaction could still land — the footer only waits */}
             <Button
@@ -626,6 +718,9 @@ export function TransactionStatusScreen({
               onPress={onDashboard}
             />
           </>
+        ) : stage === 'unreachable' ? (
+          /* Rm1: only Done — the watched transaction may still land, so nothing here sends it again */
+          <Button label="Done" variant="primary" testID="tx-status-done" onPress={onDashboard} />
         ) : (
           /* stuck */
           <>
@@ -664,7 +759,7 @@ function StatusRing({stage}: {stage: Stage}) {
       <X size={56} color="#F87171" strokeWidth={2} />
     </View>
   );
-  if (stage === 'stuck') return (
+  if (stage === 'stuck' || stage === 'unreachable') return (
     <View className="w-32 h-32 rounded-full items-center justify-center bg-[rgba(242,181,59,0.08)]" style={{borderWidth: 1.5, borderColor: '#F2B53B', borderStyle: 'dashed'}}>
       <AlertTriangle size={52} color="#F2B53B" strokeWidth={1.75} />
     </View>
