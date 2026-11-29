@@ -158,6 +158,51 @@ it('M3: retry with nothing failed (the screen found a value unusable) re-reads t
     expect(mockEstimate).toHaveBeenCalledTimes(2);
     expect(mockRent).toHaveBeenCalledTimes(4);
   });
+  // final-batch (d): end with the re-reads settled, not in flight (their late state update was an act() warning)
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+});
+
+it('final-batch (d): a SOL send whose token-account rent is out of band — retry is the "nothing failed" re-read of the prices AND the rent (pins the isToken term of rentOutOfBand)', async () => {
+  mockRent.mockImplementation(async (n: number) => (n === 0 ? RENT.account : 100));
+  const {result} = renderHook(() => useSendFeeQuote('native', null), {wrapper});
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+  act(() => result.current.retry());
+  await waitFor(() => {
+    expect(mockEstimate).toHaveBeenCalledTimes(2); // without the isToken term only the rent would be read again
+    expect(mockRent).toHaveBeenCalledTimes(4);
+  });
+  await waitFor(() => expect(result.current.quote.status).toBe('ready'));
+});
+
+describe('final review I1 — the reads belong to ONE mounted #12, not to the session', () => {
+  it('a second #12 mounted while the first is still mounted (Done leaves the old Send stack underneath) reads the prices, the rent and the recipient account again', async () => {
+    mockResolveCreateAta.mockResolvedValue(true);
+    const first = renderHook(() => useSendFeeQuote(NOC, RECIPIENT), {wrapper});
+    await waitFor(() => expect(first.result.current.quote).toEqual({status: 'ready', prices: PRICES, rent: RENT, createAta: true}));
+    // between the two Sends: the network got busier and the first Send created the recipient's token account
+    const LATER = {normal: 60_000, fast: 400_000, urgent: 2_000_000};
+    mockEstimate.mockResolvedValue(LATER);
+    mockResolveCreateAta.mockResolvedValue(false);
+    const second = renderHook(() => useSendFeeQuote(NOC, RECIPIENT), {wrapper});
+    await waitFor(() => expect(second.result.current.quote).toEqual({status: 'ready', prices: LATER, rent: RENT, createAta: false}));
+    expect(mockEstimate).toHaveBeenCalledTimes(2);
+    expect(mockRent).toHaveBeenCalledTimes(4);
+    expect(mockResolveCreateAta).toHaveBeenCalledTimes(2);
+    // the first mount keeps its own reads (they belong to it)
+    expect(first.result.current.quote).toEqual({status: 'ready', prices: PRICES, rent: RENT, createAta: true});
+    first.unmount();
+    second.unmount();
+  });
+
+  it('control: one mount re-rendered keeps its one read', async () => {
+    const r = renderHook(({to}: {to: string}) => useSendFeeQuote(NOC, to), {wrapper, initialProps: {to: RECIPIENT}});
+    await waitFor(() => expect(r.result.current.quote.status).toBe('ready'));
+    r.rerender({to: RECIPIENT});
+    await waitFor(() => expect(r.result.current.quote.status).toBe('ready'));
+    expect(mockEstimate).toHaveBeenCalledTimes(1);
+    expect(mockRent).toHaveBeenCalledTimes(2);
+    expect(mockResolveCreateAta).toHaveBeenCalledTimes(1);
+  });
 });
 
 it('review 3 B: retry for a failed price read runs while the account read is still in flight, and a second tap does not double-fire it', async () => {

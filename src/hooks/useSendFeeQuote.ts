@@ -1,17 +1,21 @@
 /**
  * send-fee-truth (owner 2026-11-28): what #12 must know to show what will be signed and charged.
- *  - the three tier prices, from ONE read made when #12 opens (D1) — never refreshed under the user:
+ *  - the three tier prices, from ONE read made when #12 mounts (D1) — never refreshed under the user:
  *    the chosen one travels in the intent and is the price #21 signs;
  *  - the chain's two rent-exempt minimums (D11): a plain account's (the balance a send may not leave
  *    the account under) and a token account's (what creating the recipient's account costs). Read, not
  *    assumed: the constants in core are documented upper bounds and are used here only as ceilings;
  *  - for a token, whether the recipient's token account will be created (D4). Unknown until there is a
  *    valid recipient → 'needs-recipient'.
+ * Every read belongs to ONE mounted #12 (final review I1): its query keys carry a per-mount id. D1 assumed the
+ * Send modal unmounts on close, but Done on #21 navigates to the dashboard and leaves the old Send stack — and
+ * its #12 — mounted underneath, so session-wide keys (gcTime 0 never fires while an observer lives) handed the
+ * next Send the first Send's prices, rent and recipient-account answer. A new #12 now reads everything again.
  * A failed or implausible read is 'error' — never a default (D5). A read in flight is 'loading', also
  * after a retry. `quote` is a new object on every render: put its fields in a dependency list
  * (`prices` and `rent` are referentially stable while their read's result is).
  */
-import {useCallback} from 'react';
+import {useCallback, useId} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import {PublicKey} from '@solana/web3.js';
 import {getConnection} from '../modules/solana/connection';
@@ -39,7 +43,7 @@ export type SendFeeQuote =
   | {status: 'needs-recipient'; prices: TierPrices; rent: RentMinimums}
   | {status: 'ready'; prices: TierPrices; rent: RentMinimums; createAta: boolean};
 
-/** one read per mounted #12: never stale, dropped when #12 closes, no automatic retry or refetch */
+/** one read per mounted #12 (the keys carry its mount id): never stale, dropped when #12 unmounts, no automatic retry or refetch */
 const ONCE = {staleTime: Infinity, gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false} as const;
 
 /** D11: an integer inside [floor, ceiling] — see the band's reasoning at ACCOUNT_RENT_FLOOR_LAMPORTS */
@@ -63,10 +67,12 @@ async function readRentMinimums(): Promise<RentMinimums> {
 export function useSendFeeQuote(tokenMint: string, recipient: string | null): {quote: SendFeeQuote; retry: () => void} {
   const isToken = tokenMint !== 'native';
   const needsAccountRead = isToken && recipient !== null;
-  const prices = useQuery({queryKey: ['sendFeePrices'], queryFn: () => estimatePriorityFees(getConnection()), ...ONCE});
-  const rent = useQuery({queryKey: ['sendRentMinimums'], queryFn: readRentMinimums, ...ONCE});
+  // final review I1: stable for this mount, new for every later #12 — so a later Send never reuses an earlier one's reads
+  const mountId = useId();
+  const prices = useQuery({queryKey: ['sendFeePrices', mountId], queryFn: () => estimatePriorityFees(getConnection()), ...ONCE});
+  const rent = useQuery({queryKey: ['sendRentMinimums', mountId], queryFn: readRentMinimums, ...ONCE});
   const account = useQuery({
-    queryKey: ['sendCreateAta', tokenMint, recipient],
+    queryKey: ['sendCreateAta', mountId, tokenMint, recipient],
     queryFn: () => resolveCreateAta(getConnection(), new PublicKey(recipient ?? ''), new PublicKey(tokenMint)),
     enabled: needsAccountRead,
     ...ONCE,
