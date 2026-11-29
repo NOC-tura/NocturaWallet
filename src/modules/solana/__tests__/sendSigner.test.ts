@@ -12,6 +12,7 @@ import {usePresaleStore} from '../../../store/zustand/presaleStore';
 import {getTransferMarkupLamports} from '../transactionBuilder';
 import {SendSignerMismatchError, submitTransparentTransfer} from '../sendTransaction';
 import {KeychainManager} from '../../keychain/keychainModule';
+import {SendMaybeSentError, maybeSentOf} from '../landedSignature';
 import {base58} from '@scure/base';
 
 const ABANDON = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -202,5 +203,35 @@ describe('send-fee-truth D10 — the signer signs only the Noctura fee the user 
     usePresaleStore.setState({tgeStatus: 'claimable', isZeroFeeEligible: false});
     await expect(submitTransparentTransfer({...sol(1, A1), expectedMarkupLamports: getTransferMarkupLamports()})).resolves.toEqual({signature: 'SIG', lastValidBlockHeight: 1});
     expect(mockSendRaw).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('final batch (b)/Q5 — a broadcast that throws after signing reports the signature it signed', () => {
+  const SIGNED = base58.encode(new Uint8Array(64).fill(0xab)); // the web3.js mock's tx.sign() fills the signature with 0xab
+
+  it('sendRawTransaction throws → SendMaybeSentError with the locally known signature, the blockhash expiry and the RPC error; the key is zero-filled', async () => {
+    const reset = new Error('socket hang up');
+    mockSendRaw.mockRejectedValueOnce(reset);
+    const err: unknown = await submitTransparentTransfer(sol(1, A1)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SendMaybeSentError);
+    expect(err).toMatchObject({code: 'E_SEND_MAYBE_SENT', signature: SIGNED, lastValidBlockHeight: 1, broadcastError: reset});
+    expect(maybeSentOf(err)).toEqual({signature: SIGNED, lastValidBlockHeight: 1});
+    expect(mockSendRaw).toHaveBeenCalledTimes(1);
+    expect(mockSecrets.every(allZero)).toBe(true);
+  });
+
+  it('negative control: a failure BEFORE signing (the blockhash read) is a plain error with no signature — nothing exists that could land', async () => {
+    mockBlockhash.mockRejectedValueOnce(new Error('rpc down'));
+    const err: unknown = await submitTransparentTransfer(sol(1, A1)).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(SendMaybeSentError);
+    expect(maybeSentOf(err)).toBeNull();
+    expect(mockSendRaw).not.toHaveBeenCalled();
+  });
+
+  it('maybeSentOf keys on the code and needs a signature', () => {
+    expect(maybeSentOf(Object.assign(new Error('x'), {code: 'E_SEND_MAYBE_SENT', signature: 'S', lastValidBlockHeight: 9}))).toEqual({signature: 'S', lastValidBlockHeight: 9});
+    expect(maybeSentOf(Object.assign(new Error('x'), {signature: 'S', lastValidBlockHeight: 9}))).toBeNull();
+    expect(maybeSentOf(Object.assign(new Error('x'), {code: 'E_SEND_MAYBE_SENT', signature: '', lastValidBlockHeight: 9}))).toBeNull();
+    expect(maybeSentOf(null)).toBeNull();
   });
 });

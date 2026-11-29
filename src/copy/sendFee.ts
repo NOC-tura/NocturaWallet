@@ -14,8 +14,12 @@ export const FEE_ROW_MARKUP = 'Noctura fee';
 export const FEE_ROW_RENT = 'Recipient token account';
 /** #19 / #20 / #21: a carried value is not usable */
 export const SEND_FEE_INVALID = 'The fee for this send could not be verified. Start the send again. (E_SEND_FEE)';
-/** #21 / the signer: the Noctura fee is not the one that was shown. #21 offers only Done here, so the copy names no button it lacks (R4). */
-export const SEND_FEE_CHANGED = 'The Noctura fee changed since you reviewed this send. Nothing was sent. Start the send again. (E_SEND_FEE_CHANGED)';
+/**
+ * #21 / the signer: the Noctura fee is not the one that was shown. #21 offers only Done here, so the copy names no button it lacks (R4).
+ * Owner Q6 (2026-11-29): "No funds were sent", not "Nothing was sent" — after an earlier attempt that landed and failed, a
+ * "Fee paid" row stands beside this line, and that network fee WAS charged.
+ */
+export const SEND_FEE_CHANGED = 'The Noctura fee changed since you reviewed this send. No funds were sent. Start the send again. (E_SEND_FEE_CHANGED)';
 /** #19, its account read differs from #12's */
 export const FEE_NOTE_ACCOUNT_NEW = "The recipient's token account has to be created — the fee is higher than on the previous screen.";
 export const FEE_NOTE_ACCOUNT_EXISTS = "The recipient's token account already exists — the fee is lower than on the previous screen.";
@@ -40,3 +44,19 @@ export function belowMinimumLine(left: bigint, minimum: bigint, isSol: boolean):
     ? `This would leave ${solAmount(left)} on the account. An account must hold at least ${solAmount(minimum)} or nothing — send everything (MAX) or leave at least ${solAmount(minimum)}.`
     : `After the fees this account would hold ${solAmount(left)}. An account must hold at least ${solAmount(minimum)} or nothing — add SOL before sending.`;
 }
+
+/** #21 m5: keychain, fee check and blockhash — nothing has left the device yet */
+export const TX_PREPARING = 'Preparing transaction…';
+export const TX_PREPARING_SUB = 'Nothing has been sent yet';
+export const TX_PREPARING_CTA = 'Preparing…';
+
+/**
+ * #21 Q5 (owner 2026-11-29): the broadcast failed after the transaction was signed — the network may have it.
+ * #21 watches that signature and offers no Retry until its blockhash has expired without it landing.
+ */
+export const TX_MAYBE_SENT = 'May have been sent — checking';
+export const TX_MAYBE_SENT_SUB = 'The connection failed while sending. The network may still have this transaction, so it is not sent again while it can still arrive.';
+export const TX_MAYBE_SENT_CTA = 'Checking…';
+export const TX_MAYBE_SENT_CAPTION = "Don't close the app · this takes up to about a minute";
+/** #21 Q5: that signature's blockhash expired and it did not land — now, and only now, a Retry may sign again */
+export const TX_MAYBE_SENT_EXPIRED = 'It did not reach the network in time and can no longer arrive. No funds were sent. Tap Retry to send it again.';

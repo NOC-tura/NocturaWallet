@@ -17,14 +17,26 @@ import {formatAddress} from '../../utils/formatAddress';
 import {ERROR_CODES} from '../../constants/errors';
 import {parseTokenAmount} from '../../utils/parseTokenAmount';
 import type {TransferIntent} from '../../types/transfer';
-import {CancelledError} from '../../modules/solana/landedSignature';
+import {CancelledError, maybeSentOf} from '../../modules/solana/landedSignature';
 import {sendSchemeError} from '../../copy/accounts';
 import {queryClient} from '../../app/queryClient';
 import {recordConfirmedSendLinks} from '../../modules/accounts/linkQueue';
 import {parseA0Scheme} from '../../modules/shielded/a0/accountRegistry';
 import {getTransferMarkupLamports} from '../../modules/solana/transactionBuilder';
 import {SendFeeChangedError, sendFeeFor, type SendFee} from '../../modules/solana/sendFee';
-import {FEE_ROW_MARKUP, FEE_ROW_RENT, solAmount} from '../../copy/sendFee';
+import {
+  FEE_ROW_MARKUP,
+  FEE_ROW_RENT,
+  TX_MAYBE_SENT,
+  TX_MAYBE_SENT_CAPTION,
+  TX_MAYBE_SENT_CTA,
+  TX_MAYBE_SENT_EXPIRED,
+  TX_MAYBE_SENT_SUB,
+  TX_PREPARING,
+  TX_PREPARING_CTA,
+  TX_PREPARING_SUB,
+  solAmount,
+} from '../../copy/sendFee';
 
 // ── In-file constants ─────────────────────────────────────────────────────────
 const SOL_DECIMALS = 9;
@@ -67,13 +79,17 @@ try {
   // Modules unavailable in test/stub environment — no-op
 }
 
-/** Result of a submit attempt: either an earlier tx already landed, or we broadcast. */
+/**
+ * Result of a submit attempt: an earlier tx already landed, or a transaction was signed and broadcast.
+ * `maybeSent` (Q5): the broadcast threw after signing — the network may or may not have it; #21 watches it
+ * like any broadcast, but says so, and offers Retry only once its blockhash has expired without it landing.
+ */
 type SubmitOutcome =
   | {kind: 'alreadyLanded'; signature: string; slot: number | null}
-  | {kind: 'broadcast'; signature: string; lastValidBlockHeight: number};
+  | {kind: 'broadcast'; signature: string; lastValidBlockHeight: number; maybeSent: boolean};
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-type Stage = 'submitting' | 'broadcasting' | 'success' | 'failed' | 'stuck';
+type Stage = 'submitting' | 'broadcasting' | 'checking' | 'success' | 'failed' | 'stuck';
 
 export interface TransactionStatusScreenProps {
   intent: TransferIntent;
@@ -104,7 +120,12 @@ export function TransactionStatusScreen({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [notRetryable, setNotRetryable] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
-  const [landedFailed, setLandedFailed] = useState(false);
+  /**
+   * Final batch (a): how many attempts of this screen landed AND failed. Each one was charged its network fee,
+   * so "Fee paid" is the sum over them (plus the confirmed one, when there is one).
+   */
+  const [landedFailedCount, setLandedFailedCount] = useState(0);
+  const landedFailed = landedFailedCount > 0;
 
   // Keep a ref to the latest signature for use inside the async poll closure
   const signatureRef = useRef<string | null>(null);
@@ -177,7 +198,7 @@ export function TransactionStatusScreen({
 
       // review I1 (ruling): a Retry first asks whether an earlier attempt of this screen already landed (the
       // status can read "expired" while the transaction is on chain). An adopted attempt is a success; the
-      // fee pre-flight below must never call a transfer that landed "Nothing was sent".
+      // fee pre-flight below must never call a transfer that landed "No funds were sent".
       if (issuedSignatures.current.length > 0) {
         try {
           const landed = await findLandedSignature(getConnection(), issuedSignatures.current);
@@ -242,15 +263,19 @@ export function TransactionStatusScreen({
               expectedMarkupLamports,
             };
 
-      const attemptSubmit = async (): Promise<SubmitOutcome> => {
-        // Before spending anything, adopt an earlier attempt that already
-        // landed. A send can surface as "failed" while the tx is still in
-        // flight (connection reset after the RPC accepted it, blockhash-expiry
-        // timeout, a status poll that missed it) — re-broadcasting then pays
-        // twice.
-        const landed = await findLandedSignature!(getConnection!(), issuedSignatures.current);
-        if (landed) {
-          return {kind: 'alreadyLanded', signature: landed.signature, slot: landed.slot};
+      /**
+       * `lookUpFirst`: before spending anything, adopt an earlier attempt that already landed. A send can
+       * surface as "failed" while the tx is still in flight (connection reset after the RPC accepted it,
+       * blockhash-expiry timeout, a status poll that missed it) — re-broadcasting then pays twice. The FIRST
+       * attempt of a run skips it (n1): the Retry look-up above has just asked the same question with no
+       * await in between, and a first send has nothing to look up.
+       */
+      const attemptSubmit = async (lookUpFirst: boolean): Promise<SubmitOutcome> => {
+        if (lookUpFirst) {
+          const landed = await findLandedSignature!(getConnection!(), issuedSignatures.current);
+          if (landed) {
+            return {kind: 'alreadyLanded', signature: landed.signature, slot: landed.slot};
+          }
         }
 
         // Re-check cancellation immediately before broadcasting. The effect
@@ -262,17 +287,24 @@ export function TransactionStatusScreen({
         try {
           const sent = await submitTransparentTransfer!(buildParams(carriedPrice));
           issuedSignatures.current.push(sent.signature);
-          return {kind: 'broadcast', ...sent};
+          return {kind: 'broadcast', ...sent, maybeSent: false};
+        } catch (e) {
+          // Q5: thrown after signing — the transaction exists and may land. Record it (a later look-up adopts
+          // it) and watch it; any other error happened before anything could reach the network.
+          const maybe = maybeSentOf(e);
+          if (maybe === null) throw e;
+          issuedSignatures.current.push(maybe.signature);
+          return {kind: 'broadcast', ...maybe, maybeSent: true};
         } finally {
           submitInFlight.current = false;
         }
       };
 
       let attempt = 1;
-      let result: {signature: string; lastValidBlockHeight: number};
+      let result: {signature: string; lastValidBlockHeight: number; maybeSent: boolean};
 
       try {
-        const outcome = await attemptSubmit();
+        const outcome = await attemptSubmit(false);
         if (outcome.kind === 'alreadyLanded') {
           if (!cancelled) {
             setSignature(outcome.signature);
@@ -292,10 +324,11 @@ export function TransactionStatusScreen({
 
       if (cancelled) return;
       setSignature(result.signature);
-      setStage('broadcasting');
+      setStage(result.maybeSent ? 'checking' : 'broadcasting');
 
       let sig = result.signature;
       let lastValidBlockHeight = result.lastValidBlockHeight;
+      let maybeSent = result.maybeSent;
       let attemptStartMs = Date.now();
       let stuckSet = false;
       let i = 0;
@@ -311,7 +344,7 @@ export function TransactionStatusScreen({
           // A landed-but-failed tx has BOTH confirmationStatus AND err — check
           // err FIRST so an on-chain failure is never reported as success.
           if (r?.value?.err) {
-            setLandedFailed(true);
+            setLandedFailedCount(c => c + 1);
             setErrorMessage(mapErr(r.value.err));
             setStage('failed');
             return;
@@ -330,12 +363,27 @@ export function TransactionStatusScreen({
         if (i % 10 === 0) {
           try {
             const h = await getConnection!().getBlockHeight();
+            if (!cancelled && h > lastValidBlockHeight && maybeSent) {
+              // Q5: the signature whose broadcast threw can no longer land. One last look (it, or an earlier
+              // attempt, may have landed unseen); then — and only then — the user may Retry.
+              const landed = await findLandedSignature!(getConnection!(), issuedSignatures.current);
+              if (cancelled) return;
+              if (landed) {
+                setSignature(landed.signature);
+                setSlot(landed.slot);
+                setStage('success');
+              } else {
+                setErrorMessage(TX_MAYBE_SENT_EXPIRED);
+                setStage('failed');
+              }
+              return;
+            }
             if (!cancelled && h > lastValidBlockHeight) {
               if (attempt < MAX_ATTEMPTS) {
                 attempt++;
-                let resubmitResult: {signature: string; lastValidBlockHeight: number};
+                let resubmitResult: {signature: string; lastValidBlockHeight: number; maybeSent: boolean};
                 try {
-                  const outcome = await attemptSubmit();
+                  const outcome = await attemptSubmit(true);
                   if (outcome.kind === 'alreadyLanded') {
                     if (!cancelled) {
                       setSignature(outcome.signature);
@@ -355,8 +403,9 @@ export function TransactionStatusScreen({
                 if (cancelled) return;
                 sig = resubmitResult.signature;
                 lastValidBlockHeight = resubmitResult.lastValidBlockHeight;
+                maybeSent = resubmitResult.maybeSent;
                 setSignature(sig);
-                setStage('broadcasting');
+                setStage(maybeSent ? 'checking' : 'broadcasting');
                 attemptStartMs = Date.now();
                 stuckSet = false;
                 i = 0;
@@ -374,7 +423,8 @@ export function TransactionStatusScreen({
           }
         }
 
-        if (!stuckSet && Date.now() - attemptStartMs >= 90_000) {
+        // a maybe-sent attempt keeps its own copy ("checking") until it lands or expires
+        if (!stuckSet && !maybeSent && Date.now() - attemptStartMs >= 90_000) {
           stuckSet = true;
           setStage('stuck');
         }
@@ -411,11 +461,17 @@ export function TransactionStatusScreen({
   const feeCharged = stage === 'success' || landedFailedShown;
   const showFeeRows = fee !== null && (stage !== 'failed' || landedFailed);
   const showExtraRows = showFeeRows && !landedFailedShown;
+  // final batch (a): "Fee paid" = the network fee of EVERY landed attempt — each landed-failed one, plus the
+  // confirmed one (an adopted signature is that one). Every attempt carries the same price and limit (D8).
+  // While in flight with no landed attempt it is the one fee this send will take.
+  const feesCharged = BigInt(landedFailedCount + (stage === 'success' ? 1 : 0));
+  const networkFeeShown = fee === null ? null : feeCharged ? fee.networkLamports * feesCharged : fee.networkLamports;
 
   // ── Per-stage copy ─────────────────────────────────────────────────────────
   const COPY: Record<Stage, {label: string; sub: string; warn?: boolean}> = {
-    submitting:   {label: 'Broadcasting transaction…', sub: `Submitted to ${CHAIN.label} · waiting for first confirmation`},
+    submitting:   {label: TX_PREPARING, sub: TX_PREPARING_SUB},
     broadcasting: {label: 'Broadcasting transaction…', sub: `Submitted to ${CHAIN.label} · waiting for first confirmation`},
+    checking:     {label: TX_MAYBE_SENT, sub: TX_MAYBE_SENT_SUB, warn: true},
     success:      {label: 'Sent successfully', sub: `Confirmed on ${CHAIN.label}`},
     failed:       {label: 'Transaction failed', sub: errorMessage ?? 'The transaction did not go through.'},
     stuck:        {label: 'Taking longer than usual', sub: 'Network is congested · the tx is in the mempool but hasn\'t been included yet', warn: true},
@@ -492,8 +548,8 @@ export function TransactionStatusScreen({
           <View className="w-full bg-bg-surface-1 rounded-lg px-5 mt-3">
             <MetaRow label="Tx hash" value={truncatedSig} mono onCopy={handleCopySig} />
             <MetaRow label="Slot" value={slot != null ? String(slot) : '—'} mono />
-            {fee !== null && showFeeRows ? (
-              <MetaRow label={feeCharged ? 'Fee paid' : 'Network fee'} value={solAmount(fee.networkLamports)} testID="tx-status-fee" />
+            {networkFeeShown !== null && showFeeRows ? (
+              <MetaRow label={feeCharged ? 'Fee paid' : 'Network fee'} value={solAmount(networkFeeShown)} testID="tx-status-fee" />
             ) : null}
             {fee !== null && showExtraRows && fee.rentLamports > 0n ? (
               <MetaRow label={FEE_ROW_RENT} value={solAmount(fee.rentLamports)} testID="tx-status-rent" wide />
@@ -509,11 +565,18 @@ export function TransactionStatusScreen({
 
       {/* Sticky footer */}
       <View className="px-6 pb-2 pt-2 gap-2">
-        {(stage === 'submitting' || stage === 'broadcasting') ? (
+        {(stage === 'submitting' || stage === 'broadcasting' || stage === 'checking') ? (
           <>
-            <Button label="Broadcasting…" variant="primary" disabled onPress={() => {}} />
+            {/* Q5: no Retry while a signed transaction could still land — the footer only waits */}
+            <Button
+              label={stage === 'submitting' ? TX_PREPARING_CTA : stage === 'checking' ? TX_MAYBE_SENT_CTA : 'Broadcasting…'}
+              variant="primary"
+              disabled
+              testID="tx-status-wait"
+              onPress={() => {}}
+            />
             <Text variant="caption" className="text-fg-tertiary text-center">
-              Don't close the app · this usually takes 8–12 s
+              {stage === 'checking' ? TX_MAYBE_SENT_CAPTION : "Don't close the app · this usually takes 8–12 s"}
             </Text>
           </>
         ) : stage === 'success' ? (

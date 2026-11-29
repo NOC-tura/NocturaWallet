@@ -9,6 +9,7 @@ import {
   getTransferMarkupLamports,
 } from './transactionBuilder';
 import {SendFeeChangedError} from './sendFee';
+import {SendMaybeSentError} from './landedSignature';
 import {KeychainManager} from '../keychain/keychainModule';
 import {mnemonicToSeed} from '../keyDerivation/mnemonicUtils';
 import {
@@ -59,7 +60,9 @@ export class SendSignerMismatchError extends Error {
 /**
  * Retrieve the seed (biometric / passcode gated), derive the signer with the given scheme, refuse unless it is `expectedSigner` (M1d) and the live Noctura fee is `expectedMarkupLamports`, build the transfer instructions, sign, and broadcast via sendRawTransaction.
  *
- * Returns the signature without waiting for confirmation. The 64-byte secret key
+ * Returns the signature without waiting for confirmation. A broadcast that throws after signing throws
+ * SendMaybeSentError carrying the signature and lastValidBlockHeight (the transaction may still land).
+ * The 64-byte secret key
  * is zeroized in a finally block so it never outlives the broadcast.
  */
 export async function submitTransparentTransfer(
@@ -136,10 +139,20 @@ export async function submitTransparentTransfer(
     }).compileToV0Message();
     const tx = new VersionedTransaction(message);
     tx.sign([signer]);
-    const signature = await connection.sendRawTransaction(tx.serialize(), {
-      skipPreflight: true,
-      maxRetries: 0,
-    });
+    const raw = tx.serialize();
+    // final batch (b)/Q5: from here the transaction exists and can land. Its signature is known locally (the
+    // fee payer's signature IS the transaction id), so a broadcast that throws — possibly after the RPC
+    // accepted it — reports it: the caller watches it instead of signing a second transaction.
+    const signedSignature = base58.encode(tx.signatures[0]);
+    let signature: string;
+    try {
+      signature = await connection.sendRawTransaction(raw, {
+        skipPreflight: true,
+        maxRetries: 0,
+      });
+    } catch (e) {
+      throw new SendMaybeSentError(signedSignature, lastValidBlockHeight, e);
+    }
     return {signature, lastValidBlockHeight};
   } finally {
     zeroize(seed);

@@ -60,7 +60,7 @@ describe('sendFeeFor — the fee that is signed', () => {
   it('the errors carry their codes', () => {
     expect(new SendFeeError().code).toBe('E_SEND_FEE');
     expect(new SendFeeChangedError().code).toBe('E_SEND_FEE_CHANGED');
-    expect(new SendFeeChangedError().message).toMatch(/Nothing was sent/);
+    expect(new SendFeeChangedError().message).toMatch(/No funds were sent\. Start the send again\./); // Q6 (was /Nothing was sent/)
   });
 });
 

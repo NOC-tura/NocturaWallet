@@ -129,12 +129,17 @@ it('success path: renders "Sent successfully" and tx-status-done', async () => {
     ),
   );
 
-  await waitFor(() => {
-    expect(getByText('Sent successfully')).toBeTruthy();
-  });
+  // final review I2: the file's first render pays the cold transform/first-mount cost on CI (cold cache, coverage,
+  // parallel workers) — an explicit budget like the file's other real-timer tests, not a raised global timeout
+  await waitFor(
+    () => {
+      expect(getByText('Sent successfully')).toBeTruthy();
+    },
+    {timeout: 10_000},
+  );
 
   expect(getByTestId('tx-status-done')).toBeTruthy();
-});
+}, 15_000);
 
 it('landed-but-failed: a confirmed tx WITH err renders "Transaction failed", not success', async () => {
   mockSubmit.mockResolvedValueOnce({signature: 'S', lastValidBlockHeight: 1000});
@@ -558,7 +563,7 @@ describe('send-fee-truth — #21 signs with the carried values and shows those f
     mockLiveMarkup.current = 20_000n;
     fireEvent.press(r.getByTestId('tx-status-retry'));
     await waitFor(() => expect(r.getByText('Sent successfully')).toBeTruthy());
-    expect(r.queryByText(/Nothing was sent/)).toBeNull();
+    expect(r.queryByText(/No funds were sent/)).toBeNull(); // Q6: the refusal's copy is now "No funds were sent" (was /Nothing was sent/)
     expect(mockSubmit).toHaveBeenCalledTimes(2);
     expect(value(r, 'tx-status-fee-label')).toBe('Fee paid');
     expect(value(r, 'tx-status-rent')).toBe('0.00148844 SOL');
@@ -574,16 +579,16 @@ describe('send-fee-truth — #21 signs with the carried values and shows those f
     mockGetSignatureStatus.mockResolvedValue({value: null});
     mockGetBlockHeight.mockResolvedValue(100);
     const r = show(token);
-    await waitFor(() => expect(r.getByText(/Transaction expired/)).toBeTruthy(), {timeout: 25_000});
+    await waitFor(() => expect(r.getByText(/Transaction expired/)).toBeTruthy(), {timeout: 40_000}); // m7: a ~15 s path
     expect(r.queryByTestId('tx-status-fee')).toBeNull();
     r.unmount();
-  }, 30_000);
+  }, 45_000);
 
   it('Review Focus 5 (owner): the live Noctura fee differs from the one shown → the keychain is never asked, nothing is submitted, the reason is shown, no Retry', async () => {
     mockLiveMarkup.current = 20_000n;
     const r = show(token); // carried '0'
     await waitFor(() => expect(r.getByText(/E_SEND_FEE_CHANGED/)).toBeTruthy());
-    expect(r.getByText(/Nothing was sent/)).toBeTruthy();
+    expect(r.getByText(/No funds were sent\. Start the send again\./)).toBeTruthy(); // Q6 (was /Nothing was sent/)
     expect(mockSubmit).not.toHaveBeenCalled();
     expect(r.queryByTestId('tx-status-retry')).toBeNull();
   });
@@ -600,5 +605,135 @@ describe('send-fee-truth — #21 signs with the carried values and shows those f
     await waitFor(() => expect(r.getByText(/E_SEND_FEE\)/)).toBeTruthy());
     expect(mockSubmit).not.toHaveBeenCalled();
     expect(r.queryByTestId('tx-status-retry')).toBeNull();
+  });
+});
+
+describe('final fix batch — fees of every landed attempt, a broadcast that threw after signing, honest stage copy', () => {
+  const NOC = 'B61SyRxF2b8JwSLZHgEUF6rtn6NUikkrK1EMEgP6nhXW';
+  const TO = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk';
+  const token = {...intent, recipient: TO, tokenMint: NOC, tokenSymbol: 'NOC', amount: '1'};
+  const show = (i: TransferIntent) => render(withSafeArea(<TransactionStatusScreen intent={i} onDashboard={jest.fn()} onViewDetails={jest.fn()} />));
+  const value = (r: ReturnType<typeof render>, id: string): unknown => r.getByTestId(id).props.children;
+  const LANDED_FAILED = {value: {confirmationStatus: 'confirmed', slot: 9, err: {InstructionError: [1, 'Custom']}}};
+  // the real class (the signer module is mocked above); the screen keys on its code
+  const {SendMaybeSentError} = jest.requireActual('../../../modules/solana/landedSignature') as typeof import('../../../modules/solana/landedSignature');
+  beforeEach(() => {
+    mockLiveMarkup.current = 0n;
+  });
+
+  it('(a) landed-failed, then a Retry that confirms → "Fee paid" is BOTH network fees; rent and Noctura fee of the confirmed one only', async () => {
+    mockLiveMarkup.current = 20_000n;
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 1000}).mockResolvedValueOnce({signature: 'S2', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockImplementation(async (sig: string) => (sig === 'S1' ? LANDED_FAILED : {value: {confirmationStatus: 'confirmed', slot: 10}}));
+    const r = show({...token, createAta: true, markupLamports: '20000'});
+    await waitFor(() => expect(r.getByText('Transaction failed')).toBeTruthy());
+    expect(value(r, 'tx-status-fee')).toBe('0.00000825 SOL'); // one landed attempt
+    fireEvent.press(r.getByTestId('tx-status-retry'));
+    await waitFor(() => expect(r.getByText('Sent successfully')).toBeTruthy());
+    expect(value(r, 'tx-status-fee-label')).toBe('Fee paid');
+    expect(value(r, 'tx-status-fee')).toBe('0.0000165 SOL'); // 2 × 8 250
+    expect(value(r, 'tx-status-rent')).toBe('0.00148844 SOL'); // once
+    expect(value(r, 'tx-status-markup')).toBe('0.00002 SOL'); // once
+    r.unmount();
+  });
+
+  it('(a) two landed-failed attempts → "Fee paid" is the sum of the two, nothing else', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 1000}).mockResolvedValueOnce({signature: 'S2', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockResolvedValue(LANDED_FAILED);
+    const r = show({...token, createAta: true});
+    await waitFor(() => expect(r.getByText('Transaction failed')).toBeTruthy());
+    fireEvent.press(r.getByTestId('tx-status-retry'));
+    await waitFor(() => expect(value(r, 'tx-status-fee')).toBe('0.0000165 SOL'));
+    expect(r.getByText('Transaction failed')).toBeTruthy();
+    expect(mockSubmit).toHaveBeenCalledTimes(2);
+    expect(r.queryByTestId('tx-status-rent')).toBeNull();
+    r.unmount();
+  });
+
+  it('m4/Q6: after a landed-failed attempt, a Retry refused for a changed Noctura fee says "No funds were sent" beside the "Fee paid" row', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockResolvedValue(LANDED_FAILED);
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('Transaction failed')).toBeTruthy());
+    mockLiveMarkup.current = 20_000n;
+    fireEvent.press(r.getByTestId('tx-status-retry'));
+    await waitFor(() => expect(r.getByText(/E_SEND_FEE_CHANGED/)).toBeTruthy());
+    expect(r.getByText(/No funds were sent\./)).toBeTruthy();
+    expect(r.queryByText(/Nothing was sent/)).toBeNull();
+    expect(value(r, 'tx-status-fee-label')).toBe('Fee paid');
+    expect(value(r, 'tx-status-fee')).toBe('0.000007 SOL');
+    r.unmount();
+  });
+
+  it('(b)/Q5: the broadcast throws after signing → "May have been sent — checking", no Retry; that signature is watched and, when it confirms, adopted — never sent twice', async () => {
+    mockSubmit.mockRejectedValueOnce(new SendMaybeSentError('S1', 1000, new Error('socket hang up')));
+    mockGetSignatureStatus.mockResolvedValue({value: null});
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(r.queryByText('Transaction failed')).toBeNull();
+    expect(r.queryByTestId('tx-status-retry')).toBeNull();
+    expect(r.queryByTestId('tx-status-done')).toBeNull();
+    expect(value(r, 'tx-status-fee-label')).toBe('Network fee');
+    await waitFor(() => expect(mockGetSignatureStatus).toHaveBeenCalledWith('S1'));
+    mockGetSignatureStatus.mockResolvedValue({value: {confirmationStatus: 'confirmed', slot: 70}});
+    await waitFor(() => expect(r.getByText('Sent successfully')).toBeTruthy());
+    expect(mockSubmit).toHaveBeenCalledTimes(1);
+    expect(value(r, 'tx-status-fee')).toBe('0.000007 SOL');
+    r.unmount();
+  });
+
+  it('(b)/Q5: it never lands and its blockhash expires → only then Retry (no automatic resend); the Retry first asks about that signature', async () => {
+    mockSubmit.mockRejectedValueOnce(new SendMaybeSentError('S1', 10, new Error('timeout'))).mockResolvedValueOnce({signature: 'S2', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockResolvedValue({value: null});
+    mockGetBlockHeight.mockResolvedValue(0); // not expired yet
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    await waitFor(() => expect(mockGetBlockHeight).toHaveBeenCalled(), {timeout: 15_000}); // one expiry check ran (~5 s): still S1's to land
+    expect(r.queryByTestId('tx-status-retry')).toBeNull();
+    mockGetBlockHeight.mockResolvedValue(100); // now past S1's lastValidBlockHeight
+    await waitFor(() => expect(r.getByText(/can no longer arrive\. No funds were sent\. Tap Retry/)).toBeTruthy(), {timeout: 15_000}); // the next check (~5 s)
+    expect(mockSubmit).toHaveBeenCalledTimes(1); // expiry of a maybe-sent attempt never re-sends by itself
+    expect(r.queryByTestId('tx-status-fee')).toBeNull(); // nothing landed, nothing charged
+    const before = mockGetSignatureStatus.mock.calls.length;
+    fireEvent.press(r.getByTestId('tx-status-retry'));
+    await waitFor(() => expect(mockSubmit).toHaveBeenCalledTimes(2));
+    expect(mockGetSignatureStatus.mock.calls.slice(before).map(c => c[0])).toContain('S1');
+    r.unmount();
+  }, 45_000);
+
+  it('(b)/Q5 negative control: an error with no signature (thrown before signing) is "Transaction failed" with Retry at once', async () => {
+    mockSubmit.mockRejectedValueOnce(Object.assign(new Error('timeout'), {lastValidBlockHeight: 10}));
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('Transaction failed')).toBeTruthy());
+    expect(r.getByTestId('tx-status-retry')).toBeTruthy();
+    expect(r.queryByText('May have been sent — checking')).toBeNull();
+  });
+
+  it('m5: before anything is signed the stage says "Preparing transaction…" / nothing sent yet — not "Submitted"', async () => {
+    mockSubmit.mockImplementationOnce(() => new Promise(() => undefined));
+    const r = show(token);
+    await waitFor(() => expect(mockSubmit).toHaveBeenCalled());
+    expect(r.getByText('Preparing transaction…')).toBeTruthy();
+    expect(r.getByText('Nothing has been sent yet')).toBeTruthy();
+    expect(r.queryByText(/Submitted to/)).toBeNull();
+    expect(r.queryByText('Broadcasting transaction…')).toBeNull();
+    r.unmount();
+  });
+
+  it('n1: a Retry that adopts nothing asks about the earlier signature ONCE before signing again', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 1000}).mockResolvedValueOnce({signature: 'S2', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockImplementation(async (sig: string) => (sig === 'S1' ? LANDED_FAILED : {value: null}));
+    const r = show(token);
+    await waitFor(() => expect(r.getByText('Transaction failed')).toBeTruthy());
+    const before = mockGetSignatureStatus.mock.calls.length;
+    fireEvent.press(r.getByTestId('tx-status-retry'));
+    await waitFor(() => expect(mockSubmit).toHaveBeenCalledTimes(2));
+    const secondSubmitAt = mockSubmit.mock.invocationCallOrder[1];
+    const lookupsBeforeResend = mockGetSignatureStatus.mock.calls
+      .map((c, k) => ({sig: c[0] as string, at: mockGetSignatureStatus.mock.invocationCallOrder[k]}))
+      .slice(before)
+      .filter(x => x.sig === 'S1' && x.at < secondSubmitAt);
+    expect(lookupsBeforeResend).toHaveLength(1);
+    r.unmount();
   });
 });

@@ -12,6 +12,34 @@ export class CancelledError extends Error {
   }
 }
 
+/**
+ * Final batch (b)/Q5: the broadcast threw AFTER the transaction was signed. The RPC may have accepted it
+ * before the error (a connection reset, a timeout), so it can still land until its blockhash expires.
+ * Carries the signature — known locally the moment the transaction is signed — so the caller can watch
+ * it and adopt it, and never signs a second transaction while this one could still land.
+ */
+export class SendMaybeSentError extends Error {
+  readonly code = 'E_SEND_MAYBE_SENT' as const;
+  constructor(
+    readonly signature: string,
+    readonly lastValidBlockHeight: number,
+    readonly broadcastError: unknown,
+  ) {
+    super(broadcastError instanceof Error ? broadcastError.message : 'the broadcast failed after signing');
+    this.name = 'SendMaybeSentError';
+  }
+}
+
+/** The signature and expiry of an error thrown after signing, or null. Keyed on the code, as #21's other checks are. */
+export function maybeSentOf(e: unknown): {signature: string; lastValidBlockHeight: number} | null {
+  if (typeof e !== 'object' || e === null) return null;
+  const {code, signature, lastValidBlockHeight} = e as {code?: unknown; signature?: unknown; lastValidBlockHeight?: unknown};
+  if (code !== 'E_SEND_MAYBE_SENT' || typeof signature !== 'string' || signature.length === 0 || typeof lastValidBlockHeight !== 'number') {
+    return null;
+  }
+  return {signature, lastValidBlockHeight};
+}
+
 export interface LandedSignature {
   signature: string;
   slot: number | null;
