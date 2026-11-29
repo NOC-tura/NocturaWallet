@@ -12,7 +12,7 @@ import {PublicKey} from '@solana/web3.js';
 import {Text, Button, Card} from '../../components/ui';
 import {parseTokenAmount} from '../../utils/parseTokenAmount';
 import {fromLine, VALUE_UNKNOWN} from '../../copy/accounts';
-import {sendComputeUnitLimit, sendFeeFor} from '../../modules/solana/sendFee';
+import {SendFeeError, sendComputeUnitLimit, sendFeeFor} from '../../modules/solana/sendFee';
 import {FEE_NOTE_ACCOUNT_EXISTS, FEE_NOTE_ACCOUNT_NEW, FEE_ROW_MARKUP, FEE_ROW_RENT, TIER_LABEL, solAmount} from '../../copy/sendFee';
 import {shortAccountAddress} from '../../modules/accounts/accountList';
 import {cn} from '../../utils/cn';
@@ -110,7 +110,14 @@ type SimState =
   | 'simulating'
   /** createAta: the value the delta was priced with — the one #20 receives (priced and handed on together) */
   | {kind: 'ready'; checks: TransferCheck[]; delta: DeltaInfo; createAta: boolean}
-  | {kind: 'failed'; reason: string};
+  /** feeInvalid (m3): a carried fee value is unusable — Retry repeats it and #20 refuses it, so only Cancel is offered */
+  | {kind: 'failed'; reason: string; feeInvalid?: boolean};
+
+/** m3: the failed state of an error — a SendFeeError (keyed on its code) is the fee-invalid one */
+function failedFor(err: unknown): SimState {
+  const feeInvalid = err instanceof SendFeeError || (typeof err === 'object' && err !== null && (err as {code?: unknown}).code === 'E_SEND_FEE');
+  return {kind: 'failed', reason: err instanceof Error ? err.message : 'Simulation failed', feeInvalid};
+}
 
 // ── Props ────────────────────────────────────────────────────────────────────
 interface TxSimulateScreenProps {
@@ -271,8 +278,7 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
           }
         } catch (err) {
           if (cancelled) return;
-          const reason = err instanceof Error ? err.message : 'Simulation failed';
-          setSimState({kind: 'failed', reason});
+          setSimState(failedFor(err));
         }
       } else {
         // Modules absent (test/stub env only) — set ready with best-effort delta.
@@ -282,7 +288,7 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
         try {
           setSimState({kind: 'ready', checks: [], delta: deltaFor(intent, intent.createAta), createAta: intent.createAta});
         } catch (err) {
-          setSimState({kind: 'failed', reason: err instanceof Error ? err.message : 'Simulation failed'});
+          setSimState(failedFor(err));
         }
       }
     };
@@ -300,8 +306,9 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
   const handleContinue = () => {
     const now = Date.now();
     if (now - lastTapRef.current < 500) return;
-    lastTapRef.current = now;
+    // carried Minor (d): stamp only a tap that advances — a tap refused by the state check must not swallow the next one
     if (typeof simState !== 'object' || simState.kind !== 'ready') return;
+    lastTapRef.current = now;
     onContinue({...intent, createAta: simState.createAta});
   };
 
@@ -320,6 +327,14 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
   };
 
   const isSimulating = simState === 'simulating';
+  // m2: #19's account read differed from #12's — the fee #20 will show is not #12's, so say so in the failed state too
+  // ("Continue anyway" hands on resolvedCreateAta). Not for an unusable fee: there is no fee to compare.
+  const failedNote =
+    typeof simState === 'object' && simState.kind === 'failed' && !simState.feeInvalid && intent.tokenMint !== 'native' && resolvedCreateAta !== intent.createAta
+      ? resolvedCreateAta
+        ? FEE_NOTE_ACCOUNT_NEW
+        : FEE_NOTE_ACCOUNT_EXISTS
+      : null;
 
   // ── Eyebrow text ──────────────────────────────────────────────────────────
   const eyebrowContent = (() => {
@@ -479,8 +494,12 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
             </Card>
           </>
         ) : typeof simState === 'object' && simState.kind === 'failed' ? (
-          /* No extra cards in failed state — sticky bar below handles CTAs */
-          null
+          /* No cards in the failed state — the sticky bar below handles CTAs; m2: the fee-differs note when it applies */
+          failedNote !== null ? (
+            <Text variant="caption" className="text-warning" testID="tx-simulate-fee-note">
+              {failedNote}
+            </Text>
+          ) : null
         ) : null}
       </ScrollView>
 
@@ -515,6 +534,9 @@ export function TxSimulateScreen({intent, onContinue, onCancel}: TxSimulateScree
             </Pressable>
             <Button label="Cancel" variant="tertiary" onPress={onCancel} testID="tx-simulate-cancel" />
           </>
+        ) : typeof simState === 'object' && simState.kind === 'failed' && simState.feeInvalid ? (
+          /* m3: an unusable carried fee — Retry would repeat it and #20 would refuse it: only Cancel */
+          <Button label="Cancel" variant="primary" onPress={onCancel} testID="tx-simulate-cancel" />
         ) : typeof simState === 'object' && simState.kind === 'failed' ? (
           <>
             <Button

@@ -328,4 +328,38 @@ describe('send-fee-truth — #19 simulates and shows the carried values (owner 2
     fireEvent.press(r.getByTestId('tx-simulate-continue'));
     await waitFor(() => expect(onContinue).toHaveBeenCalledWith({...token, createAta: true}));
   });
+
+  it('m3: an unusable carried value → only Cancel (Retry would repeat it, #20 would refuse it)', async () => {
+    const r = show({...token, priorityFeeMicroLamports: 0});
+    await waitFor(() => expect(r.getByText(/E_SEND_FEE\)/)).toBeTruthy());
+    expect(r.queryByTestId('tx-simulate-retry')).toBeNull();
+    expect(r.queryByTestId('tx-simulate-continue')).toBeNull(); // no "Continue anyway"
+    expect(r.getByTestId('tx-simulate-cancel')).toBeTruthy();
+    expect(r.queryByTestId('tx-simulate-fee-note')).toBeNull();
+  });
+
+  it('m3 control: a simulation that fails for another reason keeps Retry and "Continue anyway"', async () => {
+    const {simulateTransaction} = require('../../../modules/solana/simulation') as {simulateTransaction: jest.Mock};
+    simulateTransaction.mockResolvedValueOnce({success: false, error: {action: 'boom', code: 'E1', message: 'boom'}});
+    const r = show(token);
+    await waitFor(() => expect(r.getByTestId('tx-simulate-retry')).toBeTruthy());
+    expect(r.getByTestId('tx-simulate-continue').props.accessibilityLabel).toBe('Continue anyway');
+  });
+
+  it("m2: the simulation fails after #19's account read differed from #12's → the failed state still says the fee differs", async () => {
+    mockResolveCreateAta.mockResolvedValue(true); // #12 said the account exists
+    const {simulateTransaction} = require('../../../modules/solana/simulation') as {simulateTransaction: jest.Mock};
+    simulateTransaction.mockResolvedValueOnce({success: false, error: {action: 'boom', code: 'E1', message: 'boom'}});
+    const r = show(token);
+    await waitFor(() => expect(r.getByTestId('tx-simulate-retry')).toBeTruthy());
+    expect(value(r, 'tx-simulate-fee-note')).toBe("The recipient's token account has to be created — the fee is higher than on the previous screen.");
+  });
+
+  it('m2 control: the same answer as #12 → no note in the failed state', async () => {
+    const {simulateTransaction} = require('../../../modules/solana/simulation') as {simulateTransaction: jest.Mock};
+    simulateTransaction.mockResolvedValueOnce({success: false, error: {action: 'boom', code: 'E1', message: 'boom'}});
+    const r = show(token);
+    await waitFor(() => expect(r.getByTestId('tx-simulate-retry')).toBeTruthy());
+    expect(r.queryByTestId('tx-simulate-fee-note')).toBeNull();
+  });
 });
