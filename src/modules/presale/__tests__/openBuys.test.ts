@@ -10,6 +10,7 @@ const mockStatus = jest.fn();
 const mockHeight = jest.fn();
 jest.mock('../../solana/connection', () => ({getConnection: () => ({getSignatureStatus: mockStatus, getBlockHeight: mockHeight})}));
 const mockRecord = jest.fn(async (_rec: unknown) => undefined);
+// every mock of recordPresalePurchase must return a Promise: the real function is async and never throws synchronously
 jest.mock('../presaleModule', () => ({recordPresalePurchase: (rec: unknown) => mockRecord(rec)}));
 const mockDisk = new Map<string, string>();
 jest.mock('../../../store/mmkv/instances', () => ({
@@ -233,4 +234,44 @@ it('2o (review R5): resetOpenBuys (wallet wipe) empties memory and storage', () 
   resetOpenBuys();
   expect(usePresaleOpenBuyStore.getState()).toMatchObject({buys: [], recorded: []});
   expect(mockDisk.get('noctura-presale-open-buys') ?? '').not.toContain('"A"');
+});
+
+it('2p (review I1): two concurrent settles — one drops the entry as dead, the other sees it landed → exactly one POST, one recorded signature', async () => {
+  addOpenBuy(buy('A', 100));
+  mockHeight.mockResolvedValue(500);
+  mockStatus.mockResolvedValueOnce(NOT_FOUND).mockResolvedValueOnce(confirmed(9));
+  const [s1, s2] = await Promise.all([settleOpenBuys(ME), settleOpenBuys(ME)]);
+  expect(s1.landed).toEqual([]);
+  expect(s2.landed).toEqual([expect.objectContaining({signature: 'A', slot: 9})]);
+  expect(mockRecord).toHaveBeenCalledTimes(1);
+  expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'A'}));
+  expect(usePresaleOpenBuyStore.getState().recorded).toEqual(['A']);
+});
+
+it('2q (review M3): a recorded signature that is re-added is dropped by recordLandedBuy, which sends nothing', () => {
+  addOpenBuy(buy('A', 100));
+  expect(recordLandedBuy('A')).toBe(true);
+  addOpenBuy(buy('A', 100)); // re-added after it was recorded
+  expect(sigs(listOpenBuys(ME))).toEqual(['A']);
+  expect(recordLandedBuy('A')).toBe(false);
+  expect(listOpenBuys(ME)).toEqual([]);
+  expect(mockRecord).toHaveBeenCalledTimes(1);
+});
+
+it('2r (review M5): a malformed entry on disk is dropped on rehydrate; listOpenBuys does not throw', () => {
+  const good = buy('G', 10);
+  mockDisk.set(
+    'noctura-presale-open-buys',
+    JSON.stringify({
+      version: 1,
+      state: {
+        buys: [good, {signature: 'NOREC', lastValidBlockHeight: 5}, {signature: 'H', lastValidBlockHeight: 'x', record: good.record}, null, 7, {signature: 'R', lastValidBlockHeight: 5, record: {}}],
+        recorded: ['X', 3],
+      },
+    }),
+  );
+  usePresaleOpenBuyStore.persist.rehydrate();
+  expect(() => listOpenBuys(ME)).not.toThrow();
+  expect(sigs(listOpenBuys(ME))).toEqual(['G']);
+  expect(usePresaleOpenBuyStore.getState().recorded).toEqual(['X']);
 });

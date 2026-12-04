@@ -3,9 +3,9 @@
  *
  * A buy enters when it is SIGNED (before its first broadcast) and leaves only when the chain has answered:
  *  - it landed → recorded with the coordinator, the captured referrer cleared;
- *  - it landed and failed (confirmed) → nothing moved;
  *  - its blockhash expired more than EXPIRY_MARGIN_BLOCKS ago AND a history look-up made after that height
- *    read did not find it → it can no longer land.
+ *    read did not find it (a buy that landed and FAILED counts as not found: nothing moved) → it can no
+ *    longer land. A landed-and-failed buy therefore stays open until expiry plus margin — the cautious choice.
  * While a wallet has an entry nothing new may be signed for it: not by the status screen, not by a new buy
  * flow, not after an app restart. Entries belong to a buyer (record.buyerAddress): another wallet's entries
  * never gate this one.
@@ -79,6 +79,7 @@ export function recordLandedBuy(signature: string, fallback?: PresalePurchaseRec
   });
   if (record.buyerAddress) {
     // best-effort archive; never throws (core/presale/record.ts)
+    // the real recordPresalePurchase is async and never throws synchronously (mocks must return a Promise)
     recordPresalePurchase(record).catch(() => undefined);
   }
   // A referred purchase consumes the captured referrer (the on-chain bonus is one-time).
@@ -118,7 +119,8 @@ export async function settleOpenBuys(buyer: string): Promise<SettledBuys> {
       found = {kind: 'unknown'};
     }
     if (found.kind === 'landed') {
-      recordLandedBuy(buy.signature); // sends it unless this device already did; removes the entry either way
+      // the entry's own record as fallback: a concurrent settle may have dropped it as dead during our await
+      recordLandedBuy(buy.signature, buy.record); // sends it unless this device already did; removes the entry either way
       settled.landed.push({...buy, slot: found.slot});
     } else if (found.kind === 'none' && height !== null && height > buy.lastValidBlockHeight + EXPIRY_MARGIN_BLOCKS) {
       dropOpenBuys([buy.signature]);

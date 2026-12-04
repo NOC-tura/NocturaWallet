@@ -11,6 +11,21 @@ export interface OpenPresaleBuy {
   record: PresalePurchaseRecord;
 }
 
+function isOpenBuy(x: unknown): x is OpenPresaleBuy {
+  if (typeof x !== 'object' || x === null) {
+    return false;
+  }
+  const b = x as {signature?: unknown; lastValidBlockHeight?: unknown; record?: unknown};
+  if (typeof b.signature !== 'string' || typeof b.lastValidBlockHeight !== 'number' || !Number.isFinite(b.lastValidBlockHeight)) {
+    return false;
+  }
+  if (typeof b.record !== 'object' || b.record === null) {
+    return false;
+  }
+  const r = b.record as {txHash?: unknown; buyerAddress?: unknown};
+  return typeof r.buyerAddress === 'string' && typeof r.txHash === 'string';
+}
+
 interface PresaleOpenBuyState {
   buys: OpenPresaleBuy[];
   /** signatures this device has already sent to the coordinator — never sent again (newest last, bounded) */
@@ -27,6 +42,14 @@ interface PresaleOpenBuyState {
 export const usePresaleOpenBuyStore = create<PresaleOpenBuyState>()(
   persist((): PresaleOpenBuyState => ({buys: [], recorded: []}), {
     name: 'noctura-presale-open-buys',
+    version: 1,
     storage: createJSONStorage(() => mmkvPublicStorage),
+    // Whatever is on disk is untrusted shape: keep only well-formed entries so a gate caller can never throw on one.
+    merge: (persisted, current): PresaleOpenBuyState => {
+      const p = (persisted ?? {}) as {buys?: unknown; recorded?: unknown};
+      const buys = Array.isArray(p.buys) ? p.buys.filter(isOpenBuy) : [];
+      const recorded = Array.isArray(p.recorded) ? p.recorded.filter((x): x is string => typeof x === 'string') : [];
+      return {...current, buys, recorded};
+    },
   }),
 );
