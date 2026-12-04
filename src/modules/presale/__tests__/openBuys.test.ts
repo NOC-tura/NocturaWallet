@@ -265,13 +265,25 @@ it('2r (review M5): a malformed entry on disk is dropped on rehydrate; listOpenB
     JSON.stringify({
       version: 1,
       state: {
-        buys: [good, {signature: 'NOREC', lastValidBlockHeight: 5}, {signature: 'H', lastValidBlockHeight: 'x', record: good.record}, null, 7, {signature: 'R', lastValidBlockHeight: 5, record: {}}],
+        buys: [good, {signature: 'NOREC', lastValidBlockHeight: 5}, {signature: 'H', lastValidBlockHeight: 'x', record: good.record}, null, 7, {signature: 'R', lastValidBlockHeight: 5, record: {}},
+          {signature: 'NOBUYER', lastValidBlockHeight: 5, record: {...good.record, buyerAddress: undefined}},
+          {signature: 'NOTX', lastValidBlockHeight: 5, record: {...good.record, txHash: undefined}},
+        ],
         recorded: ['X', 3],
       },
     }),
   );
   usePresaleOpenBuyStore.persist.rehydrate();
   expect(() => listOpenBuys(ME)).not.toThrow();
-  expect(sigs(listOpenBuys(ME))).toEqual(['G']);
+  expect(listOpenBuys(ME)).toEqual([good]);
+  expect(usePresaleOpenBuyStore.getState().buys).toEqual([good]);
+  expect(usePresaleOpenBuyStore.getState().recorded).toEqual(['X']);
+});
+
+it('2s (review M6): a payload written under another version still reaches the merge — nothing is silently emptied', () => {
+  const good = buy('G', 10, REF);
+  mockDisk.set('noctura-presale-open-buys', JSON.stringify({version: 0, state: {buys: [good], recorded: ['X']}}));
+  usePresaleOpenBuyStore.persist.rehydrate();
+  expect(listOpenBuys(ME)).toEqual([good]);
   expect(usePresaleOpenBuyStore.getState().recorded).toEqual(['X']);
 });

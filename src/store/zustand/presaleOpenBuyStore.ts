@@ -43,6 +43,8 @@ export const usePresaleOpenBuyStore = create<PresaleOpenBuyState>()(
   persist((): PresaleOpenBuyState => ({buys: [], recorded: []}), {
     name: 'noctura-presale-open-buys',
     version: 1,
+    // every payload reaches the sanitising merge below, whatever its version: a bump must never empty the lists
+    migrate: (persisted: unknown): unknown => persisted,
     storage: createJSONStorage(() => mmkvPublicStorage),
     // Whatever is on disk is untrusted shape: keep only well-formed entries so a gate caller can never throw on one.
     merge: (persisted, current): PresaleOpenBuyState => {
