@@ -1,8 +1,39 @@
-# Presale Buy — Never Buy Twice, Never Lose a Buy — Implementation Plan (r2)
+# Presale Buy — Never Buy Twice, Never Lose a Buy — Implementation Plan (r4)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 ## Change log
+
+**r4 — 2026-12-04**, after the r3 re-review (`.superpowers/presale-plan-review-r3-2026-12-04.md`: APPROVED WITH FIXES, 0 Critical · 4 Important · 5 Minor) and the coordinator's rulings on it.
+
+| r3 finding | What changed in r4 |
+|---|---|
+| 1 tsc TS2367 | Task 3: the broadcast state lives in an object field (`const broadcast: {state: Broadcast}`), so the `'maybe'` comparisons in the loop type-check. |
+| 2 honesty: failure ring, wrong figures | Ruling: "Could not check yet" and the two "earlier purchase" states are NOT failures. They draw the warning ring (the existing `stuck` ring), never the red X. In the two earlier-purchase states the "You buy ≈ N NOC · Paid …" card and the Tx hash / Slot rows are not shown; the earlier buy's signature is never put in `signature` — it is a separate link, "View the earlier purchase on Solscan →". Tests 3i, 3p, 3t; three mutant rows. |
+| 3 `!left` untested | Test 3y (maybe-sent → unreachable → Done → the network returns → checking → the flag is false) + the mutant row `inFlight && !left` → `inFlight`. |
+| 4 test 5d | Persistent mocks and the SAME `QueryClient`; a settle on every render now fails 5d. The allocation re-read is its own test (5h). Mutant row corrected ("remove the dependency array"). |
+| 5 settle wording | Ruling: no settle on focus. D11, the r3 O4 row, Task 5b and Known limits now say: the settle runs when the dashboard MOUNTS (a cold start) and whenever a buy is started (confirm screen, status screen) — not when the Home tab pops to an already mounted dashboard. |
+| 6 persist mutant row | 2o now asserts the entry is on disk before the reset, so removing `persist` turns 2c AND 2o red. |
+| 7 leftovers | Task 3 step 4.8 removes the unused lazy `recordPresalePurchase` and the unused `useReferralCaptureStore` import; the loop variable is `leftNow` (it shadowed the new `left` state). |
+| 8 `left` never cleared | Ruling: `left` resets when the screen regains focus, so Back and the Home tab agree. Task 4, test 4l. |
+| 9 wrong sentence | "the registry keeps the buy" corrected for "Could not check yet" (r3 change-log row R2 and D7). |
+
+**r3 — 2026-12-04**, after the r2 re-review (`.superpowers/presale-plan-review-2026-11-29.md`, "Re-review r2": APPROVED WITH FIXES, 0 Critical · 4 Important · 4 Minor) and the coordinator's rulings O4 / O5.
+
+| Item | What changed in r3 |
+|---|---|
+| R1 double record | The registry remembers the signatures it recorded (`recorded`, persisted, bounded). `recordLandedBuy(signature, fallback?)` is the one decision point: exactly one `POST` per `txHash` per device. The screen no longer re-adds an entry. Tests 2l, 2m, 2n, 3w. |
+| R2 states that never let go | "Could not check yet" and "An earlier purchase is still being checked" are final for the SCREEN: Done / Back close it. (r4 correction: in "Could not check yet" the registry normally holds nothing of this screen — a Retry is offered only after its entries were dropped as failed on chain or expired past the margin; in "An earlier purchase is still being checked" the registry does hold that earlier buy.) `mayLand` = in flight, slow, unreachable only. Tests 3p, 3t. |
+| R3 tsc gate | Test 1i's mock has a typed parameter (no TS2493). |
+| R4 / O5 nothing settles outside a buy flow | New Task 5b: one bounded settle on dashboard mount (`usePresaleSync`) when this wallet has an open buy; no RPC call when it has none. |
+| R5 | Entries are keyed by buyer (`listOpenBuys(buyer)`, `settleOpenBuys(buyer)`); a wallet wipe calls `resetOpenBuys()` (Task 5b). Tests 2j, 2o, 5g. |
+| R6 | The poll treats an `err` as final only at `confirmed` / `finalized`. Test 3x. |
+| R7 | A Retry no longer drops this screen's entries on a bare `none`; the registry's margin rule (`settleOpenBuys`) decides. |
+| R8 | Recorded in Known limits (a failed best-effort POST is not retried). |
+| O4 | The Home tab is refused ONLY while a buy is in flight (preparing / sending / pending / checking). After Done it pops as usual; a buy that lands after that is recorded at the next settle — the next cold start of the app (dashboard mount) or the next buy attempt (r4 wording). The flag is `presaleBuyInFlight()`. Tests 4i, 4j, 4k. |
+| Settled by the re-review's runs | 4h (tab tap pops under Jest), 4g (`isFocused` under Jest) and 2c (`rehydrate()` is synchronous) pass as written — no longer listed as unsettled. |
+
+Task 6 (Send #21 `isFocused` + Navigator test) is unchanged from r2.
 
 **r2 — 2026-11-29**, after the Fable review (`presale-plan-review.md`: 2 Critical, 6 Important, 9 Minor) and the owner's answers.
 
@@ -22,7 +53,7 @@
 | Owner Q3 | Copy: "Cancel" → "Done"; "Trying again…"; "Wait a few minutes, then check your allocation…" + Solscan link; the "mempool" claim is gone. |
 | Owner Q4 | Task 7 Step 5: (a) airplane mode with the minimum amount, (b) ONE real minimum buy only on the owner's "zdaj"; plus Home-tab tap and Send Back checks. No fault switch in the signer. |
 
-r1 is superseded entirely; do not execute from an r1 copy.
+r1 and r2 are superseded; do not execute from an older copy.
 
 ---
 
@@ -56,13 +87,13 @@ r1 is superseded entirely; do not execute from an r1 copy.
 - **D2 — every throw after signing is maybe-sent**, a preflight refusal included (owner Q1: the wait of about a minute is accepted). `skipPreflight: false` and three tries of the same bytes stay.
 - **D3 — the signer reports the signed transaction at once**: `onSigned({signature, lastValidBlockHeight, effectiveReferrerAddress, rawTransaction})`, called after `tx.sign` + `serialize` and BEFORE the first broadcast. If the callback throws, nothing is broadcast and the error is a plain (pre-broadcast) error. The signer returns its locally computed signature, not the RPC's echo (a node's answer must not be able to redirect the watch).
 - **D4 — every network call is bounded** with the existing `withTimeout`: signer reads 12 s each (a timeout is a plain error: nothing was signed), each broadcast try 12 s (three tries ≈ 38 s, inside a blockhash's life; a timeout after signing is maybe-sent), screen reads 8 s, look-ups 15 s (a timeout is `unknown`). The keychain prompt is user-driven and not bounded.
-- **D5 — one registry, one recorder.** `openBuys` (persisted, MMKV public — signatures and addresses are public) holds each signed buy with the record the coordinator is to get. An entry leaves only when the chain answered: landed (→ recorded, capture cleared), landed-and-failed, or expired past the margin with a history look-up of `none`. `recordLandedBuy(signature)` removes-and-records in one synchronous step, so a signature is recorded at most once per device, across screens and restarts. (Server-side dedupe on `txHash` stays unverifiable from this repo — U1.)
-- **D6 — the coordinator is told only by `POST /solana/purchase`** (best-effort, never throws). Adoption sends it; a buy that lands while no screen watches is sent by the next `settleOpenBuys()`.
-- **D7 — leaving depends on the state (owner Q2).** Where a buy may still land (`stuck`, `unreachable`, a look-up that could not be answered): Done / Back call `onDashboard` (push; the screen stays mounted, watches, records, never signs — `signingStopped`). On `success` and on a definitive failure: Done / Back call `onClose` → `navigation.popTo('Dashboard')`, which removes Presale → Confirm → Status. The confirm screen is never returned to from the status screen.
+- **D5 — one registry, one recorder.** `openBuys` (persisted, MMKV public — signatures and addresses are public) holds each signed buy with the record the coordinator is to get. An entry leaves only when the chain answered: landed (→ recorded, capture cleared), landed-and-failed, or expired past the margin with a history look-up of `none`. `recordLandedBuy(signature, fallback?)` is the one recorder: it removes the entry, remembers the signature in a persisted `recorded` list and only then sends, so a signature is sent at most once per device — whoever notices it (watching screen, confirm screen, dashboard) and however often. Entries are keyed by buyer; a wallet wipe resets the registry. (Server-side dedupe on `txHash` stays unverifiable from this repo — U1.)
+- **D6 — the coordinator is told only by `POST /solana/purchase`** (best-effort, never throws). Adoption sends it; a buy that lands while no screen watches is sent by the next `settleOpenBuys(buyer)` — the confirm screen, a new status screen, or the dashboard on mount (O5: one bounded settle, only when this wallet has an open buy).
+- **D7 — leaving depends on the state (owner Q2; re-review R2).** While the screen is still WATCHING a buy that may land (`stuck`, `unreachable`): Done / Back call `onDashboard` (push; the screen stays mounted, watches, records, never signs — `signingStopped`). In every other non-flight state — `success`, any `failed` (also "Could not check yet" and "An earlier purchase is still being checked": the run has ended and nothing is watched. In the first, this screen's own buys are already dead — failed on chain, or expired past the margin — and normally no longer in the registry; in the second, the registry holds the earlier buy and gates the next one) — Done / Back call `onClose` → `navigation.popTo('Dashboard')`, which removes Presale → Confirm → Status. The confirm screen is never returned to from the status screen.
 - **D8 — Back.** Refused with an alert while `submitting` / `sending` / `broadcasting` / `checking`; otherwise it is Done (D7). The listener exists only while the screen is focused (`isFocused` from `useIsFocused()`); iOS swipe off.
 - **D9 — 120 s without a usable answer → "Can't reach the network", Done only.** Reads are bounded (D4), so a hanging read counts as no answer.
 - **D10 — "expired" is said only after `blockHeight > lastValidBlockHeight + 30` AND a history look-up made after that read said `none`.** The 30-block margin (about 12 s) covers a look-up answered by a node behind the one that gave the height.
-- **D11 — the Home tab: refuse the press, do not hide the bar.** The only library path that pops the stack checks `event.defaultPrevented`, so a `tabPress` listener on `HomeTab` that calls `preventDefault()` closes it exactly, also for a programmatic `tabPress`. Hiding the bar would change the layout of a screen the owner drew with it, shift the content when it reappears, and close only the finger path. The listener refuses while any mounted status screen reports "a buy may land" (`presaleBuyWatch()`); while it is in flight it shows the same alert as Back; otherwise it is silent (Done is on the screen). If some other path still unmounts the screen, D5 prevents the second buy.
+- **D11 — the Home tab: refuse the press, do not hide the bar; only while in flight (ruling O4).** The only library path that pops the stack checks `event.defaultPrevented`, so a `tabPress` listener on `HomeTab` that calls `preventDefault()` closes it exactly, also for a programmatic `tabPress`. Hiding the bar would change the layout of a screen the owner drew with it and close only the finger path. The listener refuses, with the same alert as Back, while a mounted status screen that the user has not left is preparing / sending / pending / checking (`presaleBuyInFlight()`). In every other state — also after Done on slow / unreachable — the tab pops as usual: the watcher is lost and the registry (D5) still gates the next buy. A buy that lands after that is NOT recorded at that moment: the tab pops to a dashboard that is already mounted, so no settle runs. It is recorded at the next settle — when the dashboard mounts again (a cold start of the app, O5) or when a buy is next started (confirm screen / status screen). Ruling: no settle on focus. Nothing is lost meanwhile: the buy is on chain and the allocation shown is read from chain.
 - **D12 — no automatic second signature (review I4).** Re-broadcasting the SAME signed bytes cannot buy twice by protocol (one signature executes at most once), whatever any RPC node answers. A NEW signature is safe only if the old one is provably dead, and that proof comes from RPC answers. So: automatic = same bytes only (every ~5 s while `blockHeight <= lastValidBlockHeight`); new signature = the user's Retry only, after D10. `MAX_ATTEMPTS` and the resubmit branch are deleted. Cost: under congestion the user taps Retry after about a minute instead of the app trying twice more by itself. Finding 1 disappears structurally (the loop has nothing left that signs); `signingStopped` remains as the guard on Retry.
 
 ## Known limits — NOT fixed here (say so in the PR body)
@@ -72,6 +103,9 @@ r1 is superseded entirely; do not execute from an r1 copy.
 - Send's #21 has the same unbounded reads and the same automatic re-signing (D4, D12 are presale-only here). Reported for a follow-up; not changed.
 - Review M9: nothing calls `useSessionStore.unlock()` / `touchActivity()` today. If auto-lock is wired later, its `navigationRef.reset` will unmount a status screen mid-buy; the registry (D5) is what will keep that from becoming a second buy.
 - The new states have design notes but no drawn mockups (Task 7).
+- A buy that lands after its status screen was popped (Home tab after Done, or Done on a state that closes) is recorded at the next settle — the next cold start (dashboard mount) or the next buy attempt — not at the moment it lands. No settle on focus (ruling). The purchase itself and the allocation shown (read from chain) are unaffected.
+- Re-review R8: the record is sent best-effort after the entry is removed and the signature remembered; a POST that fails (bad network) is not retried. Revisit when U1 (server-side dedupe) is answered — retrying is only safe if the coordinator dedupes.
+- Not changed (re-review (c)): after Send's Done, Back on the new dashboard pops back to the stale #21, whose Back is Done again.
 
 ## Global Constraints
 
@@ -92,7 +126,7 @@ r1 is superseded entirely; do not execute from an r1 copy.
 
 1. Try 1 of the broadcast times out, tries 2–3 are refused by preflight → maybe-sent, not a plain failure. (Task 1, 1b)
 2. A broadcast try that never settles → the signer still ends (maybe-sent) within three bounded tries. (Task 1, 1f)
-3. The registry survives an app restart and a buy that lands while nothing watches is recorded once by the next settle. (Task 2, 2c, 2g)
+3. The registry survives an app restart; a buy that lands while nothing watches is recorded by the next settle — also from the dashboard, with no new buy — and never twice. (Task 2, 2c, 2g, 2l; Task 3, 3w; Task 5b, 5d)
 4. The signer hangs after `onSigned` → the screen already watches, shows no "Nothing has been sent yet", and records the buy when it lands. (Task 3, 3b)
 5. A buy opened by another screen / an earlier run blocks a new signature until the chain answers. (Task 3, 3t; Task 5, 5a)
 6. A stale mounted status screen must not handle Back or lose its `isFocused` wiring. (Task 4, 4d, 4g; Task 6, 6a, 6b)
@@ -103,8 +137,10 @@ r1 is superseded entirely; do not execute from an r1 copy.
 |---|---|---|
 | `src/modules/presale/presaleBuyModule.ts` | modify | one `signAndBroadcast`; `onSigned`; timeouts; `PresaleBuyMaybeSentError` |
 | `src/modules/presale/__tests__/presaleBuyModule.test.ts` | modify | signer tests |
-| `src/store/zustand/presaleOpenBuyStore.ts` | create | persisted list of open buys |
-| `src/modules/presale/openBuys.ts` | create | add / drop / record-once / settle; the "may be left?" watch flag |
+| `src/store/zustand/presaleOpenBuyStore.ts` | create | persisted open buys + recorded signatures |
+| `src/modules/presale/openBuys.ts` | create | add / drop / record-once / settle / reset; the "in flight" flag |
+| `src/hooks/usePresaleSync.ts` (+ its test) | modify | one settle on dashboard mount (O5) |
+| `src/screens/settings/WipeWalletScreen.tsx` (+ its test) | modify | reset the registry on wipe |
 | `src/modules/presale/__tests__/openBuys.test.ts` | create | registry tests |
 | `src/copy/presaleBuy.ts` | create | presale status copy |
 | `src/screens/presale/PresaleBuyStatusScreen.tsx` | modify | state machine, footer, Back |
@@ -276,7 +312,8 @@ Append inside `describe('Task 4 — …')`:
       useReferralCaptureStore.getState().setCapturedReferrer(CAPTURED_REF);
       noAllocation();
       const order: string[] = [];
-      const send = jest.fn(async () => {
+      // typed parameter: `send.mock.calls[0][0]` below must type-check (TS2493 on a parameterless mock)
+      const send = jest.fn(async (_raw: Uint8Array) => {
         order.push('send');
         return 'x';
       });
@@ -494,27 +531,33 @@ error. The returned signature is the locally computed one.
 export interface OpenPresaleBuy {
   signature: string;
   lastValidBlockHeight: number;
-  /** what the coordinator is told when this signature lands (txHash === signature) */
+  /** what the coordinator is told when this signature lands (txHash === signature); record.buyerAddress is the entry's owner */
   record: PresalePurchaseRecord;
 }
-export const usePresaleOpenBuyStore: /* zustand */ {buys: OpenPresaleBuy[]};
+export const usePresaleOpenBuyStore: /* zustand */ {buys: OpenPresaleBuy[]; recorded: string[]};
 
 // openBuys.ts
 export const EXPIRY_MARGIN_BLOCKS = 30;
 export const SETTLE_READ_TIMEOUT_MS = 8_000;
 export const SETTLE_LOOKUP_TIMEOUT_MS = 15_000;
+export const RECORDED_MEMORY = 200;
 export function addOpenBuy(buy: OpenPresaleBuy): void;
-export function listOpenBuys(): OpenPresaleBuy[];
+/** the open buys of ONE wallet — another wallet's entries never gate this one */
+export function listOpenBuys(buyer: string): OpenPresaleBuy[];
 export function dropOpenBuys(signatures: readonly string[]): void;
-/** remove + record in one synchronous step; false when the signature is not open (already recorded or dropped) */
-export function recordLandedBuy(signature: string): boolean;
+/**
+ * The ONE place a landed buy is recorded. Sends the record of the open entry — or `fallback` when the entry
+ * was already dropped — unless this device has recorded that signature before. True when it sent it now.
+ */
+export function recordLandedBuy(signature: string, fallback?: PresalePurchaseRecord): boolean;
 export interface SettledBuys { landed: Array<OpenPresaleBuy & {slot: number | null}>; open: OpenPresaleBuy[] }
-/** ask the chain about every open buy except `ignore`; landed ones are recorded and removed, dead ones removed */
-export function settleOpenBuys(ignore?: readonly string[]): Promise<SettledBuys>;
-export interface PresaleBuyWatch { inFlight: boolean }
-export function setPresaleBuyWatch(owner: object, watch: PresaleBuyWatch | null): void;
-/** null when no mounted status screen is watching a buy that may still land */
-export function presaleBuyWatch(): PresaleBuyWatch | null;
+/** ask the chain about every open buy of `buyer`: landed ones are recorded and removed, dead ones removed */
+export function settleOpenBuys(buyer: string): Promise<SettledBuys>;
+/** wallet wipe: forget everything, in memory and on disk */
+export function resetOpenBuys(): void;
+/** a mounted status screen says whether its buy is in flight (preparing / sending / pending / checking) */
+export function setPresaleBuyInFlight(owner: object, inFlight: boolean): void;
+export function presaleBuyInFlight(): boolean;
 ```
 
 - [ ] **Step 1: Write the failing tests**
@@ -524,7 +567,7 @@ export function presaleBuyWatch(): PresaleBuyWatch | null;
 ```ts
 /**
  * presale-buy-resend: the registry of signed presale buys whose outcome the chain has not yet given.
- * It gates a new signature and is the only place a landed buy is recorded (once per signature).
+ * It gates a new signature and is the only place a landed buy is recorded — once per signature per device.
  */
 jest.mock('../../solana/withTimeout', () => {
   const actual = jest.requireActual('../../solana/withTimeout') as typeof import('../../solana/withTimeout');
@@ -555,25 +598,40 @@ import {
   dropOpenBuys,
   recordLandedBuy,
   settleOpenBuys,
-  setPresaleBuyWatch,
-  presaleBuyWatch,
+  resetOpenBuys,
+  setPresaleBuyInFlight,
+  presaleBuyInFlight,
   EXPIRY_MARGIN_BLOCKS,
+  RECORDED_MEMORY,
 } from '../openBuys';
 import {usePresaleOpenBuyStore, type OpenPresaleBuy} from '../../../store/zustand/presaleOpenBuyStore';
 import {useReferralCaptureStore} from '../../../store/zustand/referralCaptureStore';
 
+const ME = 'Buyer1111111111111111111111111111111111111';
+const OTHER = 'Other1111111111111111111111111111111111111';
 const REF = 'Ref11111111111111111111111111111111111111111';
-const buy = (signature: string, lastValidBlockHeight: number, referrerAddress?: string): OpenPresaleBuy => ({
+const recordOf = (signature: string, buyerAddress = ME, referrerAddress?: string): OpenPresaleBuy['record'] => ({
+  txHash: signature,
+  buyerAddress,
+  paymentToken: 'SOL',
+  paymentAmount: 1,
+  nocAmount: 1000,
+  usdValue: 100,
+  stage: 1,
+  referrerAddress,
+});
+const buy = (signature: string, lastValidBlockHeight: number, referrerAddress?: string, buyer = ME): OpenPresaleBuy => ({
   signature,
   lastValidBlockHeight,
-  record: {txHash: signature, buyerAddress: 'Buyer', paymentToken: 'SOL', paymentAmount: 1, nocAmount: 1000, usdValue: 100, stage: 1, referrerAddress},
+  record: recordOf(signature, buyer, referrerAddress),
 });
+const sigs = (buys: OpenPresaleBuy[]) => buys.map(b => b.signature);
 const NOT_FOUND = {value: null};
 const confirmed = (slot: number) => ({value: {confirmationStatus: 'confirmed', slot}});
 const never = () => new Promise<never>(() => undefined);
 
 beforeEach(() => {
-  usePresaleOpenBuyStore.setState({buys: []});
+  usePresaleOpenBuyStore.setState({buys: [], recorded: []});
   useReferralCaptureStore.getState().clearCapturedReferrer();
   mockStatus.mockReset();
   mockHeight.mockReset();
@@ -584,9 +642,9 @@ it('2a: add / list / drop; adding the same signature twice keeps one entry', () 
   addOpenBuy(buy('A', 10));
   addOpenBuy(buy('A', 10));
   addOpenBuy(buy('B', 20));
-  expect(listOpenBuys().map(b => b.signature)).toEqual(['A', 'B']);
+  expect(sigs(listOpenBuys(ME))).toEqual(['A', 'B']);
   dropOpenBuys(['A']);
-  expect(listOpenBuys().map(b => b.signature)).toEqual(['B']);
+  expect(sigs(listOpenBuys(ME))).toEqual(['B']);
 });
 
 it('2b: recordLandedBuy records ONCE, clears the captured referrer, and a second call does nothing', () => {
@@ -597,24 +655,28 @@ it('2b: recordLandedBuy records ONCE, clears the captured referrer, and a second
   expect(mockRecord).toHaveBeenCalledTimes(1);
   expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'A', referrerAddress: REF}));
   expect(useReferralCaptureStore.getState().capturedReferrer).toBeNull();
-  expect(listOpenBuys()).toEqual([]);
+  expect(listOpenBuys(ME)).toEqual([]);
 });
 
-it('2c (Review Focus 3): the list is written to storage and read back by a fresh store (an app restart)', () => {
+it('2c: the open buys AND the recorded signatures are written to storage and read back by a fresh store (an app restart)', () => {
   addOpenBuy(buy('A', 10, REF));
-  const onDisk = mockDisk.get('noctura-presale-open-buys');
+  addOpenBuy(buy('B', 10));
+  recordLandedBuy('B');
+  const onDisk = mockDisk.get('noctura-presale-open-buys') as string;
   expect(onDisk).toContain('"A"');
-  usePresaleOpenBuyStore.setState({buys: []}); // memory lost…
-  mockDisk.set('noctura-presale-open-buys', onDisk as string); // …storage kept
+  usePresaleOpenBuyStore.setState({buys: [], recorded: []}); // memory lost…
+  mockDisk.set('noctura-presale-open-buys', onDisk); // …storage kept
   void usePresaleOpenBuyStore.persist.rehydrate();
-  expect(listOpenBuys().map(b => b.signature)).toEqual(['A']);
+  expect(sigs(listOpenBuys(ME))).toEqual(['A']);
+  expect(recordLandedBuy('B', recordOf('B'))).toBe(false); // still remembered as recorded
+  expect(mockRecord).toHaveBeenCalledTimes(1);
 });
 
 it('2d: settle — a buy still inside its blockhash and not found stays open; nothing is recorded', async () => {
   addOpenBuy(buy('A', 100));
   mockHeight.mockResolvedValue(50);
   mockStatus.mockResolvedValue(NOT_FOUND);
-  expect(await settleOpenBuys()).toEqual({landed: [], open: [expect.objectContaining({signature: 'A'})]});
+  expect(await settleOpenBuys(ME)).toEqual({landed: [], open: [expect.objectContaining({signature: 'A'})]});
   expect(mockRecord).not.toHaveBeenCalled();
 });
 
@@ -622,14 +684,14 @@ it('2e: settle — expired but INSIDE the margin stays open; past the margin and
   addOpenBuy(buy('A', 100));
   mockStatus.mockResolvedValue(NOT_FOUND);
   mockHeight.mockResolvedValue(100 + EXPIRY_MARGIN_BLOCKS);
-  expect((await settleOpenBuys()).open.map(b => b.signature)).toEqual(['A']);
+  expect(sigs((await settleOpenBuys(ME)).open)).toEqual(['A']);
   mockHeight.mockResolvedValue(100 + EXPIRY_MARGIN_BLOCKS + 1);
-  expect(await settleOpenBuys()).toEqual({landed: [], open: []});
-  expect(listOpenBuys()).toEqual([]);
+  expect(await settleOpenBuys(ME)).toEqual({landed: [], open: []});
+  expect(listOpenBuys(ME)).toEqual([]);
   expect(mockRecord).not.toHaveBeenCalled();
 });
 
-it('2f: settle — the height is read BEFORE the look-up (a buy that lands in between is seen by the look-up)', async () => {
+it('2f: settle — the height is read BEFORE the look-up, and the look-up searches history', async () => {
   addOpenBuy(buy('A', 100));
   const order: string[] = [];
   mockHeight.mockImplementation(async () => {
@@ -640,7 +702,7 @@ it('2f: settle — the height is read BEFORE the look-up (a buy that lands in be
     order.push('status');
     return NOT_FOUND;
   });
-  await settleOpenBuys();
+  await settleOpenBuys(ME);
   expect(order).toEqual(['height', 'status']);
   expect(mockStatus).toHaveBeenCalledWith('A', {searchTransactionHistory: true});
 });
@@ -650,10 +712,10 @@ it('2g (Review Focus 3): settle — a buy that landed while nothing watched is r
   addOpenBuy(buy('A', 100, REF));
   mockHeight.mockResolvedValue(500);
   mockStatus.mockResolvedValue(confirmed(77));
-  const first = await settleOpenBuys();
+  const first = await settleOpenBuys(ME);
   expect(first.landed).toEqual([expect.objectContaining({signature: 'A', slot: 77})]);
   expect(first.open).toEqual([]);
-  expect((await settleOpenBuys()).landed).toEqual([]);
+  expect((await settleOpenBuys(ME)).landed).toEqual([]);
   expect(mockRecord).toHaveBeenCalledTimes(1);
   expect(useReferralCaptureStore.getState().capturedReferrer).toBeNull();
 });
@@ -662,39 +724,78 @@ it('2h: settle — a look-up that rejects, or a height that cannot be read, neve
   addOpenBuy(buy('A', 100));
   mockHeight.mockResolvedValue(500);
   mockStatus.mockRejectedValue(new Error('rpc down'));
-  expect((await settleOpenBuys()).open.map(b => b.signature)).toEqual(['A']);
+  expect(sigs((await settleOpenBuys(ME)).open)).toEqual(['A']);
   mockHeight.mockRejectedValue(new Error('rpc down'));
   mockStatus.mockResolvedValue(NOT_FOUND);
-  expect((await settleOpenBuys()).open.map(b => b.signature)).toEqual(['A']);
+  expect(sigs((await settleOpenBuys(ME)).open)).toEqual(['A']);
 });
 
 it('2i: settle — reads that never settle end (bounded) and leave the buy open', async () => {
   addOpenBuy(buy('A', 100));
   mockHeight.mockImplementation(never);
   mockStatus.mockImplementation(never);
-  expect((await settleOpenBuys()).open.map(b => b.signature)).toEqual(['A']);
+  expect(sigs((await settleOpenBuys(ME)).open)).toEqual(['A']);
 }, 10_000);
 
-it('2j: settle — `ignore` leaves those signatures untouched and unasked; an empty registry asks nothing', async () => {
-  expect(await settleOpenBuys()).toEqual({landed: [], open: []});
-  expect(mockHeight).not.toHaveBeenCalled();
-  addOpenBuy(buy('A', 100));
-  expect(await settleOpenBuys(['A'])).toEqual({landed: [], open: []});
+it('2j (review R5): entries are keyed by buyer — another wallet\'s open buy is not listed, not asked about, does not gate, and stays', async () => {
+  addOpenBuy(buy('THEIRS', 100, REF, OTHER));
+  expect(listOpenBuys(ME)).toEqual([]);
+  expect(await settleOpenBuys(ME)).toEqual({landed: [], open: []});
+  expect(mockHeight).not.toHaveBeenCalled(); // nothing of mine is open: no RPC call at all
   expect(mockStatus).not.toHaveBeenCalled();
-  expect(listOpenBuys().map(b => b.signature)).toEqual(['A']);
+  expect(sigs(listOpenBuys(OTHER))).toEqual(['THEIRS']);
 });
 
-it('2k: the watch flag — any owner watching makes it non-null; in flight wins; clearing one owner keeps the other', () => {
+it('2k: the in-flight flag — true while any owner is in flight; clearing one owner keeps the other', () => {
   const a = {};
   const b = {};
-  expect(presaleBuyWatch()).toBeNull();
-  setPresaleBuyWatch(a, {inFlight: false});
-  setPresaleBuyWatch(b, {inFlight: true});
-  expect(presaleBuyWatch()).toEqual({inFlight: true});
-  setPresaleBuyWatch(b, null);
-  expect(presaleBuyWatch()).toEqual({inFlight: false});
-  setPresaleBuyWatch(a, null);
-  expect(presaleBuyWatch()).toBeNull();
+  expect(presaleBuyInFlight()).toBe(false);
+  setPresaleBuyInFlight(a, true);
+  setPresaleBuyInFlight(b, true);
+  setPresaleBuyInFlight(a, false);
+  expect(presaleBuyInFlight()).toBe(true);
+  setPresaleBuyInFlight(b, false);
+  expect(presaleBuyInFlight()).toBe(false);
+});
+
+it('2l (review R1): exactly one POST per signature — recorded by a settle, then "recorded" again with a fallback record → nothing is sent', async () => {
+  addOpenBuy(buy('A', 100));
+  mockHeight.mockResolvedValue(500);
+  mockStatus.mockResolvedValue(confirmed(1));
+  await settleOpenBuys(ME); // e.g. the confirm screen, or the dashboard
+  expect(mockRecord).toHaveBeenCalledTimes(1);
+  // the status screen that signed A now sees it confirmed and hands over the record it kept
+  expect(recordLandedBuy('A', recordOf('A'))).toBe(false);
+  expect(mockRecord).toHaveBeenCalledTimes(1);
+});
+
+it('2m (review R1): an entry dropped as dead that later turns out to have landed is recorded from the fallback — once', () => {
+  addOpenBuy(buy('A', 100, REF));
+  dropOpenBuys(['A']); // "expired and not found" by a node that was behind
+  expect(recordLandedBuy('A')).toBe(false); // nothing to send without a record
+  expect(recordLandedBuy('A', recordOf('A', ME, REF))).toBe(true);
+  expect(recordLandedBuy('A', recordOf('A', ME, REF))).toBe(false);
+  expect(mockRecord).toHaveBeenCalledTimes(1);
+  expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'A', referrerAddress: REF}));
+});
+
+it('2n: the memory of recorded signatures is bounded (the newest RECORDED_MEMORY are kept)', () => {
+  for (let i = 0; i < RECORDED_MEMORY + 5; i++) {
+    recordLandedBuy(`S${i}`, recordOf(`S${i}`));
+  }
+  const {recorded} = usePresaleOpenBuyStore.getState();
+  expect(recorded.length).toBe(RECORDED_MEMORY);
+  expect(recorded[recorded.length - 1]).toBe(`S${RECORDED_MEMORY + 4}`);
+  expect(recorded).not.toContain('S0');
+});
+
+it('2o (review R5): resetOpenBuys (wallet wipe) empties memory and storage', () => {
+  addOpenBuy(buy('A', 100));
+  recordLandedBuy('B', recordOf('B'));
+  expect(mockDisk.get('noctura-presale-open-buys')).toContain('"A"'); // it WAS on disk (red without persist)
+  resetOpenBuys();
+  expect(usePresaleOpenBuyStore.getState()).toMatchObject({buys: [], recorded: []});
+  expect(mockDisk.get('noctura-presale-open-buys') ?? '').not.toContain('"A"');
 });
 ```
 
@@ -717,21 +818,25 @@ import type {PresalePurchaseRecord} from '../../../core/presale/record';
 export interface OpenPresaleBuy {
   signature: string;
   lastValidBlockHeight: number;
-  /** what the coordinator is told when this signature lands (txHash === signature) */
+  /** what the coordinator is told when this signature lands (txHash === signature); record.buyerAddress owns the entry */
   record: PresalePurchaseRecord;
 }
 
 interface PresaleOpenBuyState {
   buys: OpenPresaleBuy[];
+  /** signatures this device has already sent to the coordinator — never sent again (newest last, bounded) */
+  recorded: string[];
 }
 
 /**
  * Persisted to mmkvPublic: a signature, a block height and the purchase record are public data (they are on
- * chain or sent to the coordinator in clear). Persisted so that an app restart does not forget a buy that
- * may still land. Read and written only through modules/presale/openBuys.ts.
+ * chain or sent to the coordinator in clear; the buyer address and the referrer are in mmkvPublic already).
+ * The SIGNED BYTES are never stored — a signed transaction on disk would be replayable while its blockhash
+ * lives. Persisted so that an app restart does not forget a buy that may still land, nor what it recorded.
+ * Read and written only through modules/presale/openBuys.ts.
  */
 export const usePresaleOpenBuyStore = create<PresaleOpenBuyState>()(
-  persist((): PresaleOpenBuyState => ({buys: []}), {
+  persist((): PresaleOpenBuyState => ({buys: [], recorded: []}), {
     name: 'noctura-presale-open-buys',
     storage: createJSONStorage(() => mmkvPublicStorage),
   }),
@@ -745,13 +850,17 @@ export const usePresaleOpenBuyStore = create<PresaleOpenBuyState>()(
  * Signed presale buys whose outcome is not yet known (presale-buy-resend, 2026-11-29).
  *
  * A buy enters when it is SIGNED (before its first broadcast) and leaves only when the chain has answered:
- *  - it landed → recorded with the coordinator (once), the captured referrer cleared;
- *  - it landed and failed → nothing moved;
+ *  - it landed → recorded with the coordinator, the captured referrer cleared;
+ *  - it landed and failed (confirmed) → nothing moved;
  *  - its blockhash expired more than EXPIRY_MARGIN_BLOCKS ago AND a history look-up made after that height
  *    read did not find it → it can no longer land.
- * While an entry exists nothing new may be signed: not by the status screen, not by a new buy flow, not
- * after an app restart. Removing and recording is one synchronous step (recordLandedBuy), so a signature is
- * recorded at most once on this device whoever notices it first.
+ * While a wallet has an entry nothing new may be signed for it: not by the status screen, not by a new buy
+ * flow, not after an app restart. Entries belong to a buyer (record.buyerAddress): another wallet's entries
+ * never gate this one.
+ *
+ * recordLandedBuy is the ONE recorder. It remembers the signatures it sent (`recorded`, persisted), so a
+ * signature is sent to the coordinator at most once from this device, whoever notices it first and however
+ * often — the watching screen, the confirm screen's settle, the dashboard's settle.
  */
 import {getConnection} from '../solana/connection';
 import {findLandedSignature, type LandedLookup} from '../solana/landedSignature';
@@ -759,6 +868,7 @@ import {withTimeout} from '../solana/withTimeout';
 import {recordPresalePurchase} from './presaleModule';
 import {usePresaleOpenBuyStore, type OpenPresaleBuy} from '../../store/zustand/presaleOpenBuyStore';
 import {useReferralCaptureStore} from '../../store/zustand/referralCaptureStore';
+import type {PresalePurchaseRecord} from '../../../core/presale/record';
 
 export type {OpenPresaleBuy};
 
@@ -769,13 +879,18 @@ export type {OpenPresaleBuy};
 export const EXPIRY_MARGIN_BLOCKS = 30;
 export const SETTLE_READ_TIMEOUT_MS = 8_000;
 export const SETTLE_LOOKUP_TIMEOUT_MS = 15_000;
+/** how many recorded signatures are remembered */
+export const RECORDED_MEMORY = 200;
 
-export function listOpenBuys(): OpenPresaleBuy[] {
-  return usePresaleOpenBuyStore.getState().buys;
+const state = () => usePresaleOpenBuyStore.getState();
+
+/** The open buys of ONE wallet. */
+export function listOpenBuys(buyer: string): OpenPresaleBuy[] {
+  return state().buys.filter(b => b.record.buyerAddress === buyer);
 }
 
 export function addOpenBuy(buy: OpenPresaleBuy): void {
-  const buys = listOpenBuys();
+  const {buys} = state();
   if (buys.some(b => b.signature === buy.signature)) {
     return;
   }
@@ -783,26 +898,39 @@ export function addOpenBuy(buy: OpenPresaleBuy): void {
 }
 
 export function dropOpenBuys(signatures: readonly string[]): void {
-  const buys = listOpenBuys();
+  const {buys} = state();
   const kept = buys.filter(b => !signatures.includes(b.signature));
   if (kept.length !== buys.length) {
     usePresaleOpenBuyStore.setState({buys: kept});
   }
 }
 
-/** Remove + record in one synchronous step. False when the signature is not open (recorded or dropped before). */
-export function recordLandedBuy(signature: string): boolean {
-  const buy = listOpenBuys().find(b => b.signature === signature);
-  if (!buy) {
+/**
+ * The ONE place a landed buy is recorded. `fallback` is the record a status screen kept for a signature whose
+ * entry was dropped as dead (a node that was behind). Synchronous: the entry is removed and the signature
+ * remembered before anything is sent, so two callers cannot both send it. True when it was sent now.
+ */
+export function recordLandedBuy(signature: string, fallback?: PresalePurchaseRecord): boolean {
+  const {buys, recorded} = state();
+  const entry = buys.find(b => b.signature === signature);
+  if (recorded.includes(signature)) {
+    dropOpenBuys([signature]);
     return false;
   }
-  dropOpenBuys([signature]);
-  if (buy.record.buyerAddress) {
+  const record = entry?.record ?? fallback;
+  if (!record) {
+    return false;
+  }
+  usePresaleOpenBuyStore.setState({
+    buys: buys.filter(b => b.signature !== signature),
+    recorded: [...recorded, signature].slice(-RECORDED_MEMORY),
+  });
+  if (record.buyerAddress) {
     // best-effort archive; never throws (core/presale/record.ts)
-    void recordPresalePurchase(buy.record);
+    void recordPresalePurchase(record);
   }
   // A referred purchase consumes the captured referrer (the on-chain bonus is one-time).
-  if (buy.record.referrerAddress) {
+  if (record.referrerAddress) {
     useReferralCaptureStore.getState().clearCapturedReferrer();
   }
   return true;
@@ -815,9 +943,9 @@ export interface SettledBuys {
   open: OpenPresaleBuy[];
 }
 
-/** Ask the chain about every open buy except `ignore`. Bounded; never throws. */
-export async function settleOpenBuys(ignore: readonly string[] = []): Promise<SettledBuys> {
-  const buys = listOpenBuys().filter(b => !ignore.includes(b.signature));
+/** Ask the chain about every open buy of `buyer`. Bounded; never throws; no RPC call when none is open. */
+export async function settleOpenBuys(buyer: string): Promise<SettledBuys> {
+  const buys = listOpenBuys(buyer);
   const settled: SettledBuys = {landed: [], open: []};
   if (buys.length === 0) {
     return settled;
@@ -838,9 +966,8 @@ export async function settleOpenBuys(ignore: readonly string[] = []): Promise<Se
       found = {kind: 'unknown'};
     }
     if (found.kind === 'landed') {
-      if (recordLandedBuy(buy.signature)) {
-        settled.landed.push({...buy, slot: found.slot});
-      }
+      recordLandedBuy(buy.signature); // sends it unless this device already did; removes the entry either way
+      settled.landed.push({...buy, slot: found.slot});
     } else if (found.kind === 'none' && height !== null && height > buy.lastValidBlockHeight + EXPIRY_MARGIN_BLOCKS) {
       dropOpenBuys([buy.signature]);
     } else {
@@ -850,53 +977,54 @@ export async function settleOpenBuys(ignore: readonly string[] = []): Promise<Se
   return settled;
 }
 
-/** What a mounted status screen says about leaving it: a buy it watches may still land. */
-export interface PresaleBuyWatch {
-  /** preparing / sending / pending / checking — leaving is refused with an alert */
-  inFlight: boolean;
+/** Wallet wipe: forget everything, in memory and on disk. */
+export function resetOpenBuys(): void {
+  usePresaleOpenBuyStore.setState({buys: [], recorded: []});
 }
 
-const watches = new Map<object, PresaleBuyWatch>();
+// ── "A buy is in flight" — read by the navigator's Home tab ─────────────────
+const inFlightOwners = new Set<object>();
 
-export function setPresaleBuyWatch(owner: object, watch: PresaleBuyWatch | null): void {
-  if (watch === null) {
-    watches.delete(owner);
+/** A mounted status screen says whether its buy is being prepared, sent, pending or checked. */
+export function setPresaleBuyInFlight(owner: object, inFlight: boolean): void {
+  if (inFlight) {
+    inFlightOwners.add(owner);
   } else {
-    watches.set(owner, watch);
+    inFlightOwners.delete(owner);
   }
 }
 
-/** Null when no mounted status screen is watching a buy that may still land. */
-export function presaleBuyWatch(): PresaleBuyWatch | null {
-  if (watches.size === 0) {
-    return null;
-  }
-  return {inFlight: [...watches.values()].some(w => w.inFlight)};
+export function presaleBuyInFlight(): boolean {
+  return inFlightOwners.size > 0;
 }
 ```
 
 - [ ] **Step 4: Run to verify they pass**
 
-Run: `npx jest src/modules/presale/__tests__/openBuys.test.ts --forceExit` — expected: PASS (11).
+Run: `npx jest src/modules/presale/__tests__/openBuys.test.ts --forceExit` — expected: PASS (15).
 Run: `npx tsc --noEmit` — expected: no output.
 
-If 2c fails because `persist.rehydrate()` is asynchronous in the installed zustand, `await` it in the test — do not weaken the assertion.
+(`persist.rehydrate()` is synchronous in the installed zustand — the r2 re-review ran 2c as written.)
 
 - [ ] **Step 5: Mutation checks**
 
 | Mutation in `openBuys.ts` | Must go red |
 |---|---|
 | `addOpenBuy`: remove the `some(...)` guard | 2a |
-| `recordLandedBuy`: remove `dropOpenBuys([signature]);` | 2b (2 records), 2g |
+| `listOpenBuys`: remove the buyer filter | 2j |
+| `recordLandedBuy`: do not append to `recorded` | 2b is still green (the entry is gone) — **2l, 2m** go red |
+| `recordLandedBuy`: remove the `recorded.includes(signature)` block | 2l, 2m, 2c |
+| `recordLandedBuy`: ignore `fallback` (`const record = entry?.record;`) | 2m, 2n |
 | `recordLandedBuy`: remove the `clearCapturedReferrer()` block | 2b, 2g |
-| store: remove the `persist(...)` wrapper | 2c |
+| `recordLandedBuy`: `.slice(-RECORDED_MEMORY)` removed | 2n |
+| store: remove the `persist(...)` wrapper | 2c, 2o (both assert the entry is on disk first) |
 | `settleOpenBuys`: `> buy.lastValidBlockHeight + EXPIRY_MARGIN_BLOCKS` → `> buy.lastValidBlockHeight` | 2e |
 | `settleOpenBuys`: move the height read below the loop's look-up | 2f |
-| `settleOpenBuys`: `found.kind === 'none' &&` → drop on `'unknown'` too | 2h |
-| `settleOpenBuys`: `height !== null &&` removed and `height = Infinity` on a failed read | 2h (second half) |
+| `settleOpenBuys`: drop on `'unknown'` too | 2h |
+| `settleOpenBuys`: on a failed height read set `height = Infinity` | 2h (second half) |
 | remove `withTimeout` around `getBlockHeight` | 2i (times out) |
-| remove the `ignore` filter | 2j |
-| `presaleBuyWatch`: `some` → `every` | 2k |
+| `resetOpenBuys`: keep `recorded` | 2o |
+| `setPresaleBuyInFlight`: `delete` → `clear` | 2k |
 
 - [ ] **Step 6: Commit**
 
@@ -906,8 +1034,9 @@ git commit -m "feat(presale): a persisted registry of signed buys whose outcome 
 
 A buy enters when it is signed and leaves only when the chain answered
 (landed, landed-and-failed, or expired past a 30-block margin and not found).
-While one is open nothing new may be signed. Removing and recording is one
-step, so a landed buy is recorded once per device, whoever notices it.
+While a wallet has one open, nothing new may be signed for it. The registry is
+the only recorder and remembers what it recorded: one POST per signature per
+device. Entries are keyed by buyer; a wallet wipe resets it.
 
 <TRAILER>"
 ```
@@ -923,7 +1052,7 @@ step, so a landed buy is recorded once per device, whoever notices it.
 - Modify: `src/screens/presale/__tests__/PresaleBuyStatusScreen.lookup.test.tsx` (registry reset only)
 
 **Interfaces:**
-- Consumes: Task 1 (`SubmitPresaleBuyOptions.onSigned`, maybe-sent error shape), Task 2 (`addOpenBuy`, `dropOpenBuys`, `recordLandedBuy`, `settleOpenBuys`, `setPresaleBuyWatch`, `EXPIRY_MARGIN_BLOCKS`).
+- Consumes: Task 1 (`SubmitPresaleBuyOptions.onSigned`, maybe-sent error shape), Task 2 (`addOpenBuy`, `dropOpenBuys`, `recordLandedBuy`, `settleOpenBuys`, `setPresaleBuyInFlight`, `EXPIRY_MARGIN_BLOCKS`).
 - Produces: props `onDashboard: () => void` (leave, keep mounted) and **`onClose: () => void`** (final states); `export const UNREACHABLE_DONE_MS = 120_000`; stages `'submitting' | 'sending' | 'broadcasting' | 'checking' | 'success' | 'failed' | 'stuck' | 'unreachable'`; module const `IN_FLIGHT`; component values `mayLand: boolean`, `leave()`, `close()`, `done()` (Task 4 uses them); testIDs `presale-status-wait`, `presale-status-retry`, `presale-status-done`, `presale-status-details`, `presale-status-solscan`.
 
 - [ ] **Step 1: Copy file**
@@ -978,11 +1107,13 @@ export const BUY_EARLIER_ARRIVED_TITLE = 'An earlier purchase has arrived';
 export const BUY_EARLIER_ARRIVED = 'Nothing new was signed. Check your allocation on the Presale screen before buying again.';
 
 export const BUY_SOLSCAN_LINK = 'View on Solscan →';
+/** the link under an "earlier purchase" notice — it is that purchase's transaction, not this order's */
+export const BUY_EARLIER_SOLSCAN_LINK = 'View the earlier purchase on Solscan →';
 ```
 
 - [ ] **Step 2: Write the failing tests**
 
-In `PresaleBuyStatusScreen.lookup.test.tsx` add the import `import {usePresaleOpenBuyStore} from '../../../store/zustand/presaleOpenBuyStore';` and, as the first line of its `beforeEach`, `usePresaleOpenBuyStore.setState({buys: []});` (its first test leaves a buy open on purpose; the registry now outlives a screen). Also add `onClose={jest.fn()}` to its `<PresaleBuyStatusScreen …>`.
+In `PresaleBuyStatusScreen.lookup.test.tsx` add the import `import {usePresaleOpenBuyStore} from '../../../store/zustand/presaleOpenBuyStore';` and, as the first line of its `beforeEach`, `usePresaleOpenBuyStore.setState({buys: [], recorded: []});` (its first test leaves a buy open on purpose; the registry now outlives a screen). Also add `onClose={jest.fn()}` to its `<PresaleBuyStatusScreen …>`.
 
 Create `src/screens/presale/__tests__/PresaleBuyStatusScreen.resend.test.tsx`:
 
@@ -1031,7 +1162,7 @@ import {PresaleBuyStatusScreen} from '../PresaleBuyStatusScreen';
 import {useWalletStore} from '../../../store/zustand/walletStore';
 import {useReferralCaptureStore} from '../../../store/zustand/referralCaptureStore';
 import {usePresaleOpenBuyStore} from '../../../store/zustand/presaleOpenBuyStore';
-import {addOpenBuy, listOpenBuys, presaleBuyWatch} from '../../../modules/presale/openBuys';
+import {addOpenBuy, listOpenBuys, settleOpenBuys, presaleBuyInFlight} from '../../../modules/presale/openBuys';
 
 const {SendMaybeSentError} = jest.requireActual('../../../modules/solana/landedSignature') as typeof import('../../../modules/solana/landedSignature');
 const {BackHandler, Alert} = jest.requireActual('react-native') as typeof import('react-native');
@@ -1101,7 +1232,7 @@ beforeEach(() => {
   mockHeight.mockReset();
   mockResend.mockReset().mockResolvedValue('x');
   mockRecord.mockClear();
-  usePresaleOpenBuyStore.setState({buys: []});
+  usePresaleOpenBuyStore.setState({buys: [], recorded: []});
   useWalletStore.setState({publicKey: BUYER});
   useReferralCaptureStore.getState().clearCapturedReferrer();
   backHandlers = [];
@@ -1130,15 +1261,15 @@ describe('C2 — the copy is true at every moment and nothing can hang the scree
     const r = show();
     await waitFor(() => expect(r.getByText('Preparing your order…')).toBeTruthy());
     expect(r.getByText('Nothing has been sent yet')).toBeTruthy();
-    expect(listOpenBuys()).toEqual([]);
+    expect(listOpenBuys(BUYER)).toEqual([]);
     await act(async () => release());
     await waitFor(() => expect(r.getByText('Sending your order…')).toBeTruthy());
     expect(r.queryByText('Nothing has been sent yet')).toBeNull();
-    expect(listOpenBuys().map(b => b.signature)).toEqual(['P1']);
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
     r.unmount();
 
     mockSubmitSol.mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
-    usePresaleOpenBuyStore.setState({buys: []});
+    usePresaleOpenBuyStore.setState({buys: [], recorded: []});
     const s = show();
     await waitFor(() => expect(s.getByText('Order pending')).toBeTruthy());
     s.unmount();
@@ -1157,7 +1288,7 @@ describe('C2 — the copy is true at every moment and nothing can hang the scree
     expect(mockRecord).toHaveBeenCalledTimes(1);
     expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', buyerAddress: BUYER, paymentToken: 'SOL', referrerAddress: REF}));
     expect(useReferralCaptureStore.getState().capturedReferrer).toBeNull();
-    expect(listOpenBuys()).toEqual([]);
+    expect(listOpenBuys(BUYER)).toEqual([]);
     r.unmount();
   });
 
@@ -1206,7 +1337,7 @@ describe('finding 2 — a broadcast that failed after signing is watched, never 
     mockHeight.mockResolvedValue(100);
     await waitFor(() => expect(r.getByText(/can no longer arrive\. No funds were sent\. Tap Retry/)).toBeTruthy(), {timeout: 15_000});
     expect(mockSubmitSol).toHaveBeenCalledTimes(1);
-    expect(listOpenBuys()).toEqual([]);
+    expect(listOpenBuys(BUYER)).toEqual([]);
     const before = mockStatus.mock.calls.length;
     fireEvent.press(r.getByTestId('presale-status-retry'));
     await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
@@ -1237,7 +1368,7 @@ describe('finding 2 — a broadcast that failed after signing is watched, never 
     expect(r.getByText('May have been sent — checking')).toBeTruthy();
     expect(r.queryByText(/No funds were sent/)).toBeNull();
     expect(r.queryByTestId('presale-status-retry')).toBeNull();
-    expect(listOpenBuys().map(b => b.signature)).toEqual(['P1']);
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
     r.unmount();
   }, 30_000);
 
@@ -1259,7 +1390,11 @@ describe('finding 2 — a broadcast that failed after signing is watched, never 
     await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
     expect(r.getByTestId('presale-status-retry')).toBeTruthy();
     expect(r.queryByText('May have been sent — checking')).toBeNull();
-    expect(listOpenBuys()).toEqual([]);
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    // a real failure keeps the red ring and this order's figures (the control for 3p / 3t)
+    expect(r.getByTestId('presale-status-ring-failed')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-ring-warning')).toBeNull();
+    expect(r.getByTestId('presale-status-figure')).toBeTruthy();
     r.unmount();
   });
 
@@ -1368,6 +1503,15 @@ describe('finding 3 — an adopted buy is recorded like a watched one', () => {
     await waitFor(() => expect(r.getByText('Could not check yet')).toBeTruthy());
     expect(r.queryByText('Purchase failed')).toBeNull();
     expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    // not a failure: the warning ring, never the red X; it is this screen's own order, so its figures stay
+    expect(r.getByTestId('presale-status-ring-warning')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-ring-failed')).toBeNull();
+    expect(r.getByTestId('presale-status-figure')).toBeTruthy();
+    // re-review R2: the run has ended and nothing is watched — Done CLOSES the screen (it used to stay forever)
+    expect(presaleBuyInFlight()).toBe(false);
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    expect(r.onClose).toHaveBeenCalledTimes(1);
+    expect(r.onDashboard).not.toHaveBeenCalled();
     r.unmount();
   });
 });
@@ -1427,7 +1571,7 @@ describe('finding 1 — after Done the screen watches and records, and never sig
 });
 
 describe('I3 — a buy this screen did not issue blocks a new signature until the chain answers', () => {
-  it('3t (Review Focus 5): an open earlier buy → "An earlier purchase is still being checked", nothing signed, Solscan link; once it has arrived → said so, recorded once, still nothing signed; once the registry is clear → Retry signs', async () => {
+  it('3t (Review Focus 5): an open earlier buy → "An earlier purchase is still being checked", nothing signed, warning ring, no figures of the new order, the earlier purchase's own link; once it has arrived → said so, recorded once, still nothing signed; once the registry is clear → Retry signs', async () => {
     addOpenBuy(openBuy('OLD', 1000));
     mockSubmitSol.mockImplementation(signs('P1', 1000, null, 'accepted'));
     mockStatus.mockResolvedValue(NOT_FOUND);
@@ -1435,13 +1579,29 @@ describe('I3 — a buy this screen did not issue blocks a new signature until th
     const r = show();
     await waitFor(() => expect(r.getByText('An earlier purchase is still being checked')).toBeTruthy());
     expect(r.getByText('It may still arrive, so nothing new was signed. Try again in a moment.')).toBeTruthy();
-    expect(r.getByTestId('presale-status-solscan')).toBeTruthy();
     expect(mockSubmitSol).not.toHaveBeenCalled();
+    // not a failure, and not this order's transaction: warning ring, no figures, no Tx hash — only the
+    // earlier purchase's own, labelled link
+    const notAFailure = (v: typeof r) => {
+      expect(v.getByTestId('presale-status-ring-warning')).toBeTruthy();
+      expect(v.queryByTestId('presale-status-ring-failed')).toBeNull();
+      expect(v.queryByTestId('presale-status-figure')).toBeNull();
+      expect(v.queryByText('Tx hash')).toBeNull();
+      expect(v.queryByText('OLD')).toBeNull();
+      expect(v.queryByTestId('presale-status-solscan')).toBeNull();
+      expect(v.getByTestId('presale-status-earlier-solscan')).toBeTruthy();
+      expect(v.getByText('View the earlier purchase on Solscan →')).toBeTruthy();
+    };
+    notAFailure(r);
+    fireEvent.press(r.getByTestId('presale-status-done')); // re-review R2: this state closes too
+    expect(r.onClose).toHaveBeenCalledTimes(1);
+    expect(r.onDashboard).not.toHaveBeenCalled();
     r.unmount();
 
     statusBy(() => NOT_FOUND, sig => (sig === 'OLD' ? confirmed(3) : NOT_FOUND));
     const s = show();
     await waitFor(() => expect(s.getByText('An earlier purchase has arrived')).toBeTruthy());
+    notAFailure(s);
     expect(s.queryByTestId('presale-status-retry')).toBeNull();
     expect(mockRecord).toHaveBeenCalledTimes(1);
     expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'OLD'}));
@@ -1454,7 +1614,7 @@ describe('I3 — a buy this screen did not issue blocks a new signature until th
   });
 });
 
-describe('copy and the watch flag', () => {
+describe('copy and the in-flight flag', () => {
   it('3u: a Retry after an issued attempt says "Trying again…", never "Nothing has been sent yet"', async () => {
     mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted')).mockImplementationOnce(() => new Promise(() => undefined));
     mockStatus.mockResolvedValue(LANDED_FAILED);
@@ -1468,28 +1628,86 @@ describe('copy and the watch flag', () => {
     r.unmount();
   });
 
-  it('3v: the watch flag follows the stage — in flight while pending, "may land" when slow, gone on success and on unmount', async () => {
+  it('3v (ruling O4): the in-flight flag is set only while preparing / sending / pending / checking — not when slow, not on success, not after unmount', async () => {
     mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
     mockStatus.mockResolvedValue(NOT_FOUND);
     mockHeight.mockResolvedValue(0);
     const r = show();
     await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
-    expect(presaleBuyWatch()).toEqual({inFlight: true});
+    expect(presaleBuyInFlight()).toBe(true);
     jumpClock(91_000);
     await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
-    expect(presaleBuyWatch()).toEqual({inFlight: false});
+    expect(presaleBuyInFlight()).toBe(false);
     mockStatus.mockResolvedValue(confirmed(1));
     await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
-    expect(presaleBuyWatch()).toBeNull();
+    expect(presaleBuyInFlight()).toBe(false);
     r.unmount();
 
     mockSubmitSol.mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
     mockStatus.mockResolvedValue(NOT_FOUND);
     const s = show();
-    await waitFor(() => expect(presaleBuyWatch()).toEqual({inFlight: true}));
+    await waitFor(() => expect(presaleBuyInFlight()).toBe(true));
     s.unmount();
-    expect(presaleBuyWatch()).toBeNull();
+    expect(presaleBuyInFlight()).toBe(false);
   }, 20_000);
+});
+
+describe('re-review r3 — the Home tab is not refused for a screen the user has left', () => {
+  it('3y (ruling O4, the `!left` half): maybe-sent → "Can\'t reach the network" → Done → the network answers again → the left screen is "checking" (in flight) underneath, but the flag stays false', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'maybe'));
+    mockStatus.mockImplementation(rpcDown);
+    mockHeight.mockImplementation(rpcDown);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(presaleBuyInFlight()).toBe(true); // positive control: on the screen, in flight
+    jumpClock(121_000);
+    await waitFor(() => expect(r.getByText("Can't reach the network")).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    expect(r.onDashboard).toHaveBeenCalledTimes(1);
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0); // the network is back; the buy is still valid
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy(), {timeout: 15_000}); // a left screen polls every 5 s
+    expect(presaleBuyInFlight()).toBe(false);
+    r.unmount();
+  }, 40_000);
+});
+
+describe('re-review r2 — one POST per signature; an error is final only once confirmed', () => {
+  it('3w (R1): Done on "Taking longer than usual"; a settle elsewhere (confirm screen / dashboard) records the buy; the still-mounted screen then sees it confirmed → "Purchase complete" and STILL one record', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, REF, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    mockStatus.mockResolvedValue(confirmed(60));
+    const settled = await settleOpenBuys(BUYER);
+    expect(settled.landed.map(b => b.signature)).toEqual(['P1']);
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy(), {timeout: 15_000});
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', referrerAddress: REF}));
+    r.unmount();
+  }, 30_000);
+
+  it('3x (R6): an error seen only at "processed" is not final — still pending, still in the registry, no Retry; confirmed with the error → "Purchase failed" + Retry, the entry gone', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue({value: {confirmationStatus: 'processed', slot: 9, err: {InstructionError: [0, 'Custom']}}});
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    await tick(1_500); // three polls
+    expect(r.getByText('Order pending')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    expect(r.getByTestId('presale-status-retry')).toBeTruthy();
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    r.unmount();
+  });
 });
 ```
 
@@ -1512,7 +1730,7 @@ import {
   dropOpenBuys,
   recordLandedBuy,
   settleOpenBuys,
-  setPresaleBuyWatch,
+  setPresaleBuyInFlight,
   EXPIRY_MARGIN_BLOCKS,
 } from '../../modules/presale/openBuys';
 import type {PresalePurchaseRecord} from '../../../core/presale/record';
@@ -1544,6 +1762,7 @@ import {
   BUY_EARLIER_ARRIVED_TITLE,
   BUY_EARLIER_ARRIVED,
   BUY_SOLSCAN_LINK,
+  BUY_EARLIER_SOLSCAN_LINK,
 } from '../../copy/presaleBuy';
 ```
 
@@ -1604,10 +1823,15 @@ Props interface: add
 ```ts
   /** the failed state offers no Retry (the screen was left, or an earlier purchase arrived) */
   const [notRetryable, setNotRetryable] = useState(false);
-  /** failed, but a buy may still land (a look-up could not be answered, or an earlier buy is open) */
-  const [lookupUnknown, setLookupUnknown] = useState(false);
+  /** the user left with Done / Back while the buy may still land (the screen stays mounted underneath) */
+  const [left, setLeft] = useState(false);
   /** the failed state's title when it is not "Purchase failed" */
   const [failedTitle, setFailedTitle] = useState<string | null>(null);
+  /**
+   * The signature of an EARLIER purchase that stopped this run (it may still land, or it has just arrived).
+   * Never put in `signature`: nothing was signed for THIS order, so the receipt must show no Tx hash for it.
+   */
+  const [earlierSignature, setEarlierSignature] = useState<string | null>(null);
   /** some attempt of this screen was signed — a later "submitting" is a Retry */
   const [issuedAny, setIssuedAny] = useState(false);
 ```
@@ -1617,7 +1841,7 @@ Replace the block from `/** Every signature broadcast by this screen` through `c
 ```ts
   /** every signature this screen signed, across Retries — asked about before anything is signed again */
   const issued = useRef<string[]>([]);
-  /** what the coordinator gets for each of them (kept here too: the registry drops an entry it believes dead) */
+  /** what the coordinator gets for each of them — handed to the registry as the fallback when it had dropped the entry as dead */
   const records = useRef(new Map<string, PresalePurchaseRecord>());
   /** True while the signer runs — blocks a second Retry from racing it. */
   const submitInFlight = useRef(false);
@@ -1626,7 +1850,7 @@ Replace the block from `/** Every signature broadcast by this screen` through `c
    * and recording, but from then on it never asks the keychain again.
    */
   const signingStopped = useRef(false);
-  /** this screen's key in the "may be left?" flag the navigator reads */
+  /** this screen's key in the "a buy is in flight" flag the navigator's Home tab reads */
   const watchOwner = useRef({}).current;
 ```
 
@@ -1640,14 +1864,10 @@ Delete `recordedRef` (the registry records once).
 
     /** The ONE way to success — the poll and every adoption. Recorded once per signature (the registry). */
     const succeed = (sig: string, landedSlot: number | null) => {
-      if (!recordLandedBuy(sig)) {
-        // the registry had dropped it as expired (a node that was behind) — record it from what this screen kept
-        const kept = records.current.get(sig);
-        if (kept) {
-          addOpenBuy({signature: sig, lastValidBlockHeight: 0, record: kept});
-          recordLandedBuy(sig);
-        }
-      }
+      // The registry decides (re-review R1): it sends the record unless this device already sent this signature
+      // — e.g. the confirm screen's or the dashboard's settle got there first. The kept record is only the
+      // fallback for an entry that was dropped as expired by a node that was behind.
+      recordLandedBuy(sig, records.current.get(sig));
       records.current.delete(sig);
       queryClient.invalidateQueries({queryKey: ['presaleAllocation']});
       setSignature(sig);
@@ -1655,9 +1875,8 @@ Delete `recordedRef` (the registry records once).
       setStage('success');
     };
 
-    const fail = (message: string, o: {title?: string; mayLand?: boolean; retry?: boolean} = {}) => {
+    const fail = (message: string, o: {title?: string; retry?: boolean} = {}) => {
       setFailedTitle(o.title ?? null);
-      setLookupUnknown(o.mayLand === true);
       setNotRetryable(o.retry === false);
       setErrorMessage(message);
       setStage('failed');
@@ -1667,8 +1886,8 @@ Delete `recordedRef` (the registry records once).
       setStage('submitting');
       setErrorMessage(null);
       setNotRetryable(false);
-      setLookupUnknown(false);
       setFailedTitle(null);
+      setEarlierSignature(null);
 
       // Guard: in stub/test env all required modules may be null — exit gracefully
       if (
@@ -1691,6 +1910,10 @@ Delete `recordedRef` (the registry records once).
       };
 
       // ── Before anything is signed ──────────────────────────────────────────
+      if (!publicKey) {
+        fail('Wallet not loaded');
+        return;
+      }
       // 1. This screen's own earlier attempts (a Retry). A buy can be reported expired while it is on chain.
       if (issued.current.length > 0) {
         const own = await lookUp();
@@ -1700,24 +1923,28 @@ Delete `recordedRef` (the registry records once).
           return;
         }
         if (own.kind === 'unknown') {
-          fail(TX_LOOKUP_UNAVAILABLE, {title: TX_LOOKUP_UNAVAILABLE_TITLE, mayLand: true});
+          fail(TX_LOOKUP_UNAVAILABLE, {title: TX_LOOKUP_UNAVAILABLE_TITLE});
           return;
         }
-        // 'none': a Retry is offered only after each of them was seen landed-and-failed or expired past the margin
-        dropOpenBuys(issued.current);
+        // 'none' drops nothing here (re-review R7): whether an entry is dead is the registry's rule, below
       }
-      // 2. Buys this screen did not sign: another status screen, or a run of the app that was closed.
-      const others = await settleOpenBuys(issued.current);
+      // 2. Every open buy of this wallet — this screen's, another status screen's, an earlier run of the app.
+      const earlier = await settleOpenBuys(publicKey);
       if (cancelled) return;
-      if (others.landed.length > 0) {
+      const mine = earlier.landed.find(b => issued.current.includes(b.signature));
+      if (mine) {
+        succeed(mine.signature, mine.slot);
+        return;
+      }
+      if (earlier.landed.length > 0) {
         queryClient.invalidateQueries({queryKey: ['presaleAllocation']});
-        setSignature(others.landed[0].signature);
+        setEarlierSignature(earlier.landed[0].signature);
         fail(BUY_EARLIER_ARRIVED, {title: BUY_EARLIER_ARRIVED_TITLE, retry: false});
         return;
       }
-      if (others.open.length > 0) {
-        setSignature(others.open[0].signature);
-        fail(BUY_EARLIER_OPEN, {title: BUY_EARLIER_OPEN_TITLE, mayLand: true});
+      if (earlier.open.length > 0) {
+        setEarlierSignature(earlier.open[0].signature);
+        fail(BUY_EARLIER_OPEN, {title: BUY_EARLIER_OPEN_TITLE});
         return;
       }
       // 3. The user left this screen with Done: it never signs again.
@@ -1728,7 +1955,9 @@ Delete `recordedRef` (the registry records once).
 
       // ── Sign ONE transaction ───────────────────────────────────────────────
       // No await between the `cancelled` checks above and the signer call below.
-      let broadcast: Broadcast = 'sending';
+      // an object field, not a `let`: it is assigned only inside callbacks, and TypeScript would keep a `let`
+      // narrowed to 'sending' in this function's body (TS2367 on every later comparison)
+      const broadcast: {state: Broadcast} = {state: 'sending'};
       const sign = () =>
         new Promise<SignedBuy>((resolve, reject) => {
           let registered = false;
@@ -1736,7 +1965,7 @@ Delete `recordedRef` (the registry records once).
             if (registered) return;
             const record: PresalePurchaseRecord = {
               txHash: s.signature,
-              buyerAddress: publicKey ?? '',
+              buyerAddress: publicKey, // non-null: checked before signing; it also keys the registry entry
               paymentToken,
               paymentAmount,
               nocAmount: nocEstimate,
@@ -1761,16 +1990,16 @@ Delete `recordedRef` (the registry records once).
             .then(
               accepted => {
                 register(accepted); // a signer that did not call onSigned
-                broadcast = 'accepted';
+                broadcast.state = 'accepted';
               },
               (e: unknown) => {
                 const maybe = maybeSentOf(e);
                 if (maybe !== null) {
                   register({...maybe, effectiveReferrerAddress: referrerOf(e)});
-                  broadcast = 'maybe';
+                  broadcast.state = 'maybe';
                 } else if (registered) {
                   // cannot happen with the real signer (after onSigned every error is maybe-sent) — be safe
-                  broadcast = 'maybe';
+                  broadcast.state = 'maybe';
                 } else {
                   reject(e); // before signing: nothing can have reached the network
                 }
@@ -1801,27 +2030,29 @@ Delete `recordedRef` (the registry records once).
       let lastAnswerMs = Date.now();
       let unreachableSet = false;
       const watching = (): Stage =>
-        broadcast === 'maybe' ? 'checking' : stuckSet ? 'stuck' : broadcast === 'sending' ? 'sending' : 'broadcasting';
+        broadcast.state === 'maybe' ? 'checking' : stuckSet ? 'stuck' : broadcast.state === 'sending' ? 'sending' : 'broadcasting';
       setStage(watching());
 
       while (!cancelled) {
-        const left = signingStopped.current;
-        await new Promise(r => setTimeout(r, left ? LEFT_POLL_MS : POLL_MS));
+        const leftNow = signingStopped.current;
+        await new Promise(r => setTimeout(r, leftNow ? LEFT_POLL_MS : POLL_MS));
         if (cancelled) return;
         i++;
 
         try {
           const r = await withTimeout(getConnection!().getSignatureStatus(sig), RPC_READ_TIMEOUT_MS, 'signature status');
           if (cancelled) return;
-          // A landed-but-failed tx has BOTH confirmationStatus AND err — check
-          // err FIRST so an on-chain failure is never reported as success.
-          if (r?.value?.err) {
-            dropOpenBuys([sig]); // it landed and failed: it moved nothing and cannot land again
-            fail(mapErr(r.value.err));
-            return;
-          }
+          // Final only at confirmed / finalized (re-review R6): a result seen at `processed` can sit on a
+          // fork that is abandoned — neither a success nor a failure yet.
           const st = r?.value?.confirmationStatus;
           if (st === 'confirmed' || st === 'finalized') {
+            // A landed-but-failed tx has BOTH confirmationStatus AND err — check
+            // err FIRST so an on-chain failure is never reported as success.
+            if (r?.value?.err) {
+              dropOpenBuys([sig]); // it landed and failed: it moved nothing and cannot land again
+              fail(mapErr(r.value.err));
+              return;
+            }
             succeed(sig, r?.value?.slot ?? null);
             return;
           }
@@ -1830,7 +2061,7 @@ Delete `recordedRef` (the registry records once).
         }
 
         // every ~5 s: is it still valid?
-        if (left || i % 10 === 0) {
+        if (leftNow || i % 10 === 0) {
           try {
             const h = await withTimeout(getConnection!().getBlockHeight(), RPC_READ_TIMEOUT_MS, 'block height');
             if (cancelled) return;
@@ -1838,7 +2069,7 @@ Delete `recordedRef` (the registry records once).
               lastAnswerMs = Date.now();
               unreachableSet = false;
               // D12: the SAME signed bytes again while they can still land — this can never buy twice
-              if (h <= lastValidBlockHeight && broadcast !== 'sending' && signed.rawTransaction !== null) {
+              if (h <= lastValidBlockHeight && broadcast.state !== 'sending' && signed.rawTransaction !== null) {
                 withTimeout(
                   getConnection!().sendRawTransaction(signed.rawTransaction, {skipPreflight: false, maxRetries: 2}),
                   RPC_READ_TIMEOUT_MS,
@@ -1859,7 +2090,7 @@ Delete `recordedRef` (the registry records once).
                   fail(BUY_LEFT_NOT_REBOUGHT, {retry: false});
                 } else {
                   // only here may a Retry — the user's choice — sign a new transaction
-                  fail(broadcast === 'maybe' ? BUY_MAYBE_SENT_EXPIRED : BUY_EXPIRED);
+                  fail(broadcast.state === 'maybe' ? BUY_MAYBE_SENT_EXPIRED : BUY_EXPIRED);
                 }
                 return;
               }
@@ -1874,7 +2105,7 @@ Delete `recordedRef` (the registry records once).
           unreachableSet = true;
         }
         // a maybe-sent buy keeps its own copy ("checking") until it lands or expires
-        if (!stuckSet && broadcast !== 'maybe' && Date.now() - startMs >= 90_000) {
+        if (!stuckSet && broadcast.state !== 'maybe' && Date.now() - startMs >= 90_000) {
           stuckSet = true;
         }
         setStage(unreachableSet ? 'unreachable' : watching());
@@ -1893,20 +2124,22 @@ Delete `recordedRef` (the registry records once).
 
   // ── May this screen be left? ───────────────────────────────────────────────
   const inFlight = IN_FLIGHT.includes(stage);
-  /** a buy this screen knows of may still land */
-  const mayLand = inFlight || stage === 'stuck' || stage === 'unreachable' || (stage === 'failed' && lookupUnknown);
-  // the navigator's Home tab reads this (modules/presale/openBuys.ts): no popToTop under a buy that may land
+  /** the loop is still WATCHING a buy that may land (re-review R2: not a `failed` state — its run has ended) */
+  const mayLand = inFlight || stage === 'stuck' || stage === 'unreachable';
+  // Ruling O4: the navigator's Home tab is refused only while a buy is in flight on a screen the user is
+  // still on (modules/presale/openBuys.ts). Slow, unreachable, final, or left with Done: the tab pops.
   useEffect(() => {
-    setPresaleBuyWatch(watchOwner, mayLand ? {inFlight} : null);
-  }, [watchOwner, mayLand, inFlight]);
-  useEffect(() => () => setPresaleBuyWatch(watchOwner, null), [watchOwner]);
+    setPresaleBuyInFlight(watchOwner, inFlight && !left);
+  }, [watchOwner, inFlight, left]);
+  useEffect(() => () => setPresaleBuyInFlight(watchOwner, false), [watchOwner]);
 
   /** leave, keep watching (D7): the screen stays mounted and never signs again */
   const leave = () => {
     signingStopped.current = true;
+    setLeft(true);
     onDashboard();
   };
-  /** leave for good after a final result: the navigator removes this screen */
+  /** leave for good — a final result, or a failed run that watches nothing: the navigator removes this screen */
   const close = () => {
     signingStopped.current = true;
     onClose();
@@ -1917,6 +2150,13 @@ Delete `recordedRef` (the registry records once).
       Linking.openURL(getExplorerUrl(signature)).catch(() => {});
     }
   };
+  /**
+   * Not a failure (ruling 2026-12-04): the run stopped without a verdict on any purchase — "Could not check
+   * yet", "An earlier purchase is still being checked", "An earlier purchase has arrived". Warning ring.
+   */
+  const notice = stage === 'failed' && failedTitle !== null;
+  /** …and of those, the two that are about ANOTHER purchase: this order's figures and hash are not shown */
+  const earlierNotice = stage === 'failed' && earlierSignature !== null;
 ```
 
 Delete the old `onSuccess` closure (it was inside the effect that was replaced) — recording now lives in `recordLandedBuy`.
@@ -1932,7 +2172,7 @@ Delete the old `onSuccess` closure (it was inside the effect that was replaced) 
     checking:     {label: TX_MAYBE_SENT, sub: BUY_MAYBE_SENT_SUB, warn: true},
     unreachable:  {label: TX_UNREACHABLE, sub: BUY_UNREACHABLE_SUB, warn: true},
     success:      {label: 'Purchase complete', sub: 'Confirmed on Solana mainnet'},
-    // never "failed" while a buy may still land
+    // never "Purchase failed" while a buy may still land: those states carry their own title
     failed:       {label: failedTitle ?? 'Purchase failed', sub: errorMessage ?? 'The transaction did not go through.'},
     stuck:        {label: 'Taking longer than usual', sub: BUY_STUCK_SUB, warn: true},
   };
@@ -1980,7 +2220,16 @@ Delete the old `onSuccess` closure (it was inside the effect that was replaced) 
         ) : (
           /* failed · unreachable · stuck — the same shape: the one outside check, Retry where it is safe, Done */
           <>
-            {signature ? (
+            {earlierNotice && earlierSignature ? (
+              /* the earlier purchase's own link — labelled as such, never shown as this order's Tx hash */
+              <Pressable
+                testID="presale-status-earlier-solscan"
+                onPress={() => {
+                  Linking.openURL(getExplorerUrl(earlierSignature)).catch(() => {});
+                }}>
+                <Text className="text-accent-transparent text-center">{BUY_EARLIER_SOLSCAN_LINK}</Text>
+              </Pressable>
+            ) : signature ? (
               <Pressable onPress={openSolscan} testID="presale-status-solscan">
                 <Text className="text-accent-transparent text-center">{BUY_SOLSCAN_LINK}</Text>
               </Pressable>
@@ -2007,13 +2256,32 @@ Delete the old `onSuccess` closure (it was inside the effect that was replaced) 
       </View>
 ```
 
-Then: `grep -n "onPress={onDashboard}\|presale-status-cancel\|mempool\|MAX_ATTEMPTS\|recordedRef\|effectiveReferrerRef" src/screens/presale/PresaleBuyStatusScreen.tsx` must print nothing, and `grep -rn "presale-status-cancel" src` must print nothing.
+Then: `grep -n "onPress={onDashboard}\|presale-status-cancel\|mempool\|MAX_ATTEMPTS\|recordedRef\|effectiveReferrerRef\|lookupUnknown" src/screens/presale/PresaleBuyStatusScreen.tsx` must print nothing, and `grep -rn "presale-status-cancel" src` must print nothing.
 
-4.7 — `StatusRing`: `if (stage === 'stuck') return (` → `if (stage === 'stuck' || stage === 'unreachable') return (`. `sending` and `checking` keep the spinner (default branch). The "SLOW" pill stays `stuck`-only. The copy-signature clipboard helper is unchanged.
+4.7 — `StatusRing` and the cards (ruling 2026-12-04: a notice is not a failure).
+
+`StatusRing` gets a second prop and two testIDs. Its signature becomes `function StatusRing({stage, notice}: {stage: Stage; notice: boolean})`, the call site `<StatusRing stage={stage} notice={notice} />`, and its branches:
+
+- `if (stage === 'failed') return (` → `if (stage === 'failed' && !notice) return (`, and add `testID="presale-status-ring-failed"` to that branch's outer `<View>` (the red ring with the X).
+- `if (stage === 'stuck') return (` → `if (stage === 'stuck' || stage === 'unreachable' || (stage === 'failed' && notice)) return (`, and add `testID="presale-status-ring-warning"` to that branch's outer `<View>` (the existing dashed amber ring with the triangle — no new style).
+- `sending` and `checking` keep the spinner (default branch). The "SLOW" pill stays `stuck`-only.
+
+The NOC figure card (the `<View>` under the comment `{/* NOC figure card — … */}`): add `testID="presale-status-figure"` to it and wrap it `{earlierNotice ? null : ( … )}` — under "An earlier purchase …" nothing was signed for this order, and its "You buy ≈ N NOC · Paid …" would read as the earlier purchase's amount.
+
+The receipt grid: `{signature ? (` → `{signature && !earlierNotice ? (` (the Tx hash and Slot rows). The Stage and Buyer rows stay.
+
+The copy-signature clipboard helper is unchanged.
+
+4.8 — Remove what the deleted `onSuccess` leaves unused (re-review r3, finding 7):
+
+- the import `import {useReferralCaptureStore} from '../../store/zustand/referralCaptureStore';`
+- the lazy variable `let recordPresalePurchase: | typeof import('../../modules/presale/presaleModule').recordPresalePurchase | null = null;` and its two lines in the `try { … require … }` block (the `// eslint-disable-next-line` comment and the `recordPresalePurchase = require('../../modules/presale/presaleModule').recordPresalePurchase;` line). Recording now happens in `modules/presale/openBuys.ts`.
+
+Then: `grep -n "recordPresalePurchase\|useReferralCaptureStore\|const left = " src/screens/presale/PresaleBuyStatusScreen.tsx` must print nothing, and `npx eslint src/screens/presale/PresaleBuyStatusScreen.tsx` must report no `no-unused-vars` and no `no-shadow` for this file.
 
 - [ ] **Step 5: Run to verify they pass**
 
-Run: `npx jest src/screens/presale --forceExit` — expected: PASS, both files (lookup: 2; resend: 22).
+Run: `npx jest src/screens/presale --forceExit` — expected: PASS, both files (lookup: 2; resend: 25).
 Run: `npx tsc --noEmit` — expected: errors ONLY at `src/app/Navigator.tsx` (`onClose` is missing in `PresaleBuyStatusNav`). Add `onClose={() => navigation.popTo('Dashboard')}` there now (Task 4 tests it) and re-run: no output.
 
 - [ ] **Step 6: Mutation checks**
@@ -2023,8 +2291,15 @@ Run: `npx tsc --noEmit` — expected: errors ONLY at `src/app/Navigator.tsx` (`o
 | `register`: remove `addOpenBuy(…)` | 3a, 3b, 3g |
 | `sign`: resolve only in `.then` (do not `resolve` inside `register` when called from `onSigned`) | 3a ("Sending your order…"), 3b |
 | `watching()`: drop the `'sending'` case | 3a |
-| `succeed`: remove the `recordLandedBuy` block entirely | 3b, 3d, 3f, 3k, 3n, 3o, 3r |
-| `succeed`: remove only the `kept` fallback | 3o |
+| `succeed`: remove the `recordLandedBuy(…)` call | 3b, 3d, 3f, 3k, 3n, 3o, 3r |
+| `succeed`: call `recordLandedBuy(sig)` without the fallback | 3o |
+| `succeed`: bypass the registry — re-add the lazy `recordPresalePurchase` that step 4.8 removed and call `void recordPresalePurchase(records.current.get(sig)!)` beside `recordLandedBuy` | **3w** (2 records) |
+| flag effect: `inFlight && !left` → `inFlight` | **3y** |
+| `StatusRing`: ignore `notice` (always the red ring for `failed`) | 3p, 3t |
+| earlier-purchase branches: `setEarlierSignature(…)` → `setSignature(…)` | 3t ("Tx hash" row, wrong link) |
+| figure card: always rendered (drop `earlierNotice ? null :`) | 3t |
+| `StatusRing`: the warning ring for EVERY `failed` | 3i (control: a real failure keeps the red ring) |
+| poll: treat `err` as final at any confirmation level (the r2 code) | 3x |
 | `succeed`: `setSlot(null)` | 3b, 3f, 3n |
 | rejection handler: treat `maybe !== null` as a plain reject | 3d, 3e, 3f, 3g, 3h, 3j, 3k |
 | remove `withTimeout` around `getSignatureStatus` | 3c (never reaches "Can't reach the network") |
@@ -2035,16 +2310,18 @@ Run: `npx tsc --noEmit` — expected: errors ONLY at `src/app/Navigator.tsx` (`o
 | remove the re-broadcast block | 3l (`mockResend`) |
 | re-broadcast condition: drop `h <= lastValidBlockHeight &&` | 3m (`mockResend` called) |
 | step 1: on `own.kind === 'unknown'` fall through | 3p, and lookup-file test 2 |
-| step 2: remove the `others.open` branch | 3t |
-| step 2: remove the `others.landed` branch | 3t |
+| step 2: remove the `earlier.open` branch | 3t |
+| step 2: remove the `earlier.landed` (not mine) branch | 3t |
+| pre-sign: remove the `if (!publicKey)` check | tsc (`settleOpenBuys(publicKey)` no longer type-checks) |
 | step 3: remove the `signingStopped` check | 3q |
 | remove BOTH `if (cancelled) return;` after `lookUp()` and after `settleOpenBuys(…)` in the pre-sign part | 3s |
 | `done`: always `leave` | 3q (`onClose`) |
 | `done`: always `close` | 3r (`onDashboard`) |
 | `COPY.submitting`: always the preparing copy | 3u |
-| `mayLand` without `stage === 'stuck'` | 3v |
-| remove the unmount clean-up of the watch | 3v |
-| loop: `LEFT_POLL_MS` used always (ignore `left`) — a slower normal poll | none must go red; this row checks the opposite: set `left ? POLL_MS : POLL_MS` and confirm 3r still passes (M6 is a rate, not a behaviour) |
+| `mayLand` with `|| stage === 'failed'` back in | 3p, 3t (`onDashboard` instead of `onClose`) |
+| flag effect: `inFlight && !left` → `mayLand` | 3v |
+| remove the unmount clean-up of the flag | 3v |
+| loop: `leftNow ? POLL_MS : POLL_MS` (a left screen polls fast) | none must go red — confirm 3r still passes (M6 is a rate, not a behaviour) |
 
 Record red/green per row in the task report.
 
@@ -2060,8 +2337,9 @@ git commit -m "fix(presale): one signature per authorisation, watched from the m
 - It watches from onSigned, so a signer still broadcasting (or hanging)
   cannot leave 'Nothing has been sent yet' on screen; every read is bounded.
 - A broadcast that failed after signing is 'May have been sent — checking'.
-- Every success, watched or adopted, is recorded once through the registry;
-  an open buy from another screen or an earlier run blocks a new signature.
+- Every success, watched or adopted, is recorded through the registry — one
+  POST per signature; an open buy from another screen or an earlier run
+  blocks a new signature. An on-chain error is final only once confirmed.
 - Done keeps the screen only where a buy may still land; it never signs
   after Done. 'Cancel' is 'Done'; an unknown look-up is 'Could not check yet'.
 
@@ -2078,7 +2356,7 @@ git commit -m "fix(presale): one signature per authorisation, watched from the m
 - Test: `src/screens/presale/__tests__/PresaleBuyStatusScreen.resend.test.tsx` (append), `src/app/__tests__/statusScreenWiring.test.tsx` (create)
 
 **Interfaces:**
-- Consumes (Task 3): `inFlight`, `mayLand`, `leave`, `close`, `done`; (Task 2) `presaleBuyWatch()`.
+- Consumes (Task 3): `inFlight`, `mayLand`, `leave`, `close`, `done`; (Task 2) `presaleBuyInFlight()`.
 - Produces: `PresaleBuyStatusScreenProps.isFocused?: boolean` (default `true`).
 
 - [ ] **Step 1: Write the failing screen tests**
@@ -2169,6 +2447,30 @@ describe('Back — a buy in flight cannot be dropped; otherwise Back is Done', (
     expect(alertSpy).not.toHaveBeenCalled();
     r.unmount();
   });
+
+  it('4l (ruling: `left` resets on focus): a left screen that is "checking" underneath is not in flight for the Home tab; when the user comes BACK to it, Back and the Home tab agree again — both refused', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'maybe'));
+    mockStatus.mockImplementation(rpcDown);
+    mockHeight.mockImplementation(rpcDown);
+    const h: Handlers = {onDashboard: jest.fn(), onClose: jest.fn()};
+    const r = render(screen(h, 'SOL', true));
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    jumpClock(121_000);
+    await waitFor(() => expect(r.getByText("Can't reach the network")).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    r.rerender(screen(h, 'SOL', false)); // the dashboard is above it
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy(), {timeout: 15_000});
+    expect(presaleBuyInFlight()).toBe(false); // left: the Home tab pops
+    expect(pressBack()).toBeUndefined(); // not focused: no Back handling
+    r.rerender(screen(h, 'SOL', true)); // Back on the dashboard returned to it
+    await waitFor(() => expect(presaleBuyInFlight()).toBe(true)); // the Home tab is refused again…
+    expect(pressBack()).toBe(true); // …and so is Back
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+    expect(h.onDashboard).toHaveBeenCalledTimes(1);
+    r.unmount();
+  }, 40_000);
 });
 ```
 
@@ -2183,7 +2485,7 @@ Create `src/app/__tests__/statusScreenWiring.test.tsx`. Its head (imports, the s
 
 import {fireEvent} from '@testing-library/react-native';
 import {Alert} from 'react-native';
-import {setPresaleBuyWatch} from '../../modules/presale/openBuys';
+import {setPresaleBuyInFlight} from '../../modules/presale/openBuys';
 
 interface PresaleStatusProps {
   onDashboard: () => void;
@@ -2208,7 +2510,7 @@ const BUY = {paymentToken: 'SOL', amountBaseUnits: '1000000000'};
 
 beforeEach(() => {
   mockPresaleStatusProps.length = 0;
-  setPresaleBuyWatch(WATCH, null);
+  setPresaleBuyInFlight(WATCH, false);
 });
 
 describe('presale buy status — what the navigator does around it', () => {
@@ -2251,12 +2553,12 @@ describe('presale buy status — what the navigator does around it', () => {
     expect(homeRoutes(ref)).toEqual(['Dashboard']);
   });
 
-  it('4i (C1): while a status screen watches a buy in flight, the Home tab is refused: the stack stays, the alert is shown', async () => {
+  it('4i (C1): while a buy is in flight, the focused Home tab is refused: the stack stays, the alert is shown', async () => {
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const {ref, go, view} = mount(true);
     go('MainTabs');
     go('PresaleBuyStatus', BUY);
-    setPresaleBuyWatch(WATCH, {inFlight: true});
+    setPresaleBuyInFlight(WATCH, true);
     fireEvent.press(view.getByText('Home'));
     await settle();
     expect(homeRoutes(ref)).toEqual(['Dashboard', 'PresaleBuyStatus']);
@@ -2264,27 +2566,43 @@ describe('presale buy status — what the navigator does around it', () => {
     alertSpy.mockRestore();
   });
 
-  it('4j (C1): a buy that may land but is not in flight (slow, left with Done) → the Home tab is refused silently', async () => {
+  it('4j (ruling O4): after Done on a slow buy (the screen kept under a new dashboard, nothing in flight) the Home tab pops as usual', async () => {
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const {ref, go, view} = mount(true);
     go('MainTabs');
     go('PresaleBuyStatus', BUY);
-    setPresaleBuyWatch(WATCH, {inFlight: false});
+    act(() => lastProps().onDashboard());
+    expect(homeRoutes(ref)).toEqual(['Dashboard', 'PresaleBuyStatus', 'Dashboard']);
     fireEvent.press(view.getByText('Home'));
     await settle();
-    expect(homeRoutes(ref)).toEqual(['Dashboard', 'PresaleBuyStatus']);
+    expect(homeRoutes(ref)).toEqual(['Dashboard']);
     expect(alertSpy).not.toHaveBeenCalled();
     alertSpy.mockRestore();
+  });
+
+  it('4k: from another tab, the Home tab still switches back while a buy is in flight (only the focused-tab tap is refused)', async () => {
+    const {ref, go, view} = mount(true);
+    go('MainTabs');
+    go('PresaleBuyStatus', BUY);
+    setPresaleBuyInFlight(WATCH, true);
+    go('MainTabs', {screen: 'PortfolioTab'});
+    fireEvent.press(view.getByText('Home'));
+    await settle();
+    const tabs = findNested(ref.getRootState(), 'MainTabs') as NavigationState;
+    expect(tabs.routes[tabs.index]?.name).toBe('HomeTab');
+    expect(homeRoutes(ref)).toEqual(['Dashboard', 'PresaleBuyStatus']);
   });
 });
 ```
 
-**4h is the instrument check.** Run it alone before changing `Navigator.tsx`: `npx jest src/app/__tests__/statusScreenWiring.test.tsx --forceExit -t "4h"`. It must PASS on unchanged code. If it does not (the tab label is not found, or the frame-deferred pop does not happen under Jest), STOP and report exactly what happened — 4i and 4j prove nothing without it. Do not replace it with a weaker assertion on your own.
+(If `PortfolioScreen` cannot render under this file's mocks, mock it as the other screens are mocked, with the path the Navigator imports it from.)
+
+**4h is the instrument check.** Run it alone before changing `Navigator.tsx`: `npx jest src/app/__tests__/statusScreenWiring.test.tsx --forceExit -t "4h"`. It must PASS on unchanged code. If it does not (the tab label is not found, or the frame-deferred pop does not happen under Jest), STOP and report exactly what happened — 4i proves nothing without it. (The r2 re-review ran it on unchanged code: it passes, with one `act(...)` warning from `BottomTabView` that is noise.)
 
 - [ ] **Step 3: Run to verify they fail**
 
 Run: `npx jest src/app/__tests__/statusScreenWiring.test.tsx src/screens/presale/__tests__/PresaleBuyStatusScreen.resend.test.tsx --forceExit -t "4"`
-Expected: 4a–4d FAIL (`pressBack()` undefined), 4g FAIL (`isFocused` undefined), 4i and 4j FAIL (popped to `['Dashboard']`). 4e, 4f, 4h PASS (4f through the `onClose` line added at Task 3 Step 5).
+Expected: 4a–4d FAIL (`pressBack()` undefined), 4g FAIL (`isFocused` undefined), 4i FAIL (popped to `['Dashboard']`). 4e, 4f, 4h, 4j, 4k PASS already (4f through the `onClose` line added at Task 3 Step 5; 4j and 4k pin behaviour the listener must not break).
 
 - [ ] **Step 4: Implement**
 
@@ -2298,12 +2616,25 @@ Expected: 4a–4d FAIL (`pressBack()` undefined), 4g FAIL (`isFocused` undefined
   isFocused?: boolean;
 ```
 
-destructure `isFocused = true`. Directly after `const openSolscan = …` add:
+destructure `isFocused = true`. Add `presaleBuyInFlight` to the test file's `openBuys` import if it is not there yet. Directly after the `earlierNotice` line (below `openSolscan`) add:
+
+```ts
+  // Ruling 2026-12-04: `left` is about a screen the user is NOT on. When this screen is focused again (Back on
+  // the dashboard that Done pushed), it is the screen on top once more: Back and the Home tab must agree, so
+  // both are refused while its buy is in flight. It still never signs again (signingStopped stays set).
+  useEffect(() => {
+    if (isFocused) {
+      setLeft(false);
+    }
+  }, [isFocused]);
+```
+
+and below it:
 
 ```ts
   // Hardware / predictive Back. While the buy is prepared, sent or checked, leaving would drop the watch —
-  // refused. In every other state Back is Done (D7): where a buy may still land the screen is kept and stops
-  // signing; after a final result it is closed. The confirm screen below is never returned to. The iOS swipe
+  // refused. In every other state Back is Done (D7): while the loop still watches a buy that may land the
+  // screen is kept and stops signing; otherwise it is closed. The confirm screen below is never returned to. The iOS swipe
   // is off for this route (Navigator: gestureEnabled false); the screen draws no header back.
   useEffect(() => {
     if (!isFocused) {
@@ -2324,7 +2655,7 @@ destructure `isFocused = true`. Directly after `const openSolscan = …` add:
 `Navigator.tsx`:
 
 - `import {useNavigation, useRoute} from '@react-navigation/native';` → add `useIsFocused`.
-- Add imports: `import {Alert} from 'react-native';` (merge into the existing `react-native` import if there is one), `import {presaleBuyWatch} from '../modules/presale/openBuys';`, `import {BUY_BACK_BLOCKED_TITLE, BUY_BACK_BLOCKED_BODY} from '../copy/presaleBuy';`.
+- Add imports: `import {Alert} from 'react-native';` (merge into the existing `react-native` import if there is one), `import {presaleBuyInFlight} from '../modules/presale/openBuys';`, `import {BUY_BACK_BLOCKED_TITLE, BUY_BACK_BLOCKED_BODY} from '../copy/presaleBuy';`.
 - `PresaleBuyStatusNav`: after the `route` line add `const isFocused = useIsFocused();`; the element becomes
 
 ```tsx
@@ -2344,49 +2675,29 @@ destructure `isFocused = true`. Directly after `const openSolscan = …` add:
 ```
 
 - The route: `<DashboardNav.Screen name="PresaleBuyStatus" component={PresaleBuyStatusNav} options={{gestureEnabled: false}} />`
-- The Home tab — add a `listeners` prop to `<Tabs.Screen name="HomeTab" …>` (the function form: only a tap on the ALREADY focused tab pops the stack, and switching back to Home from another tab must keep working while a buy may land):
+- The Home tab — add a `listeners` prop to `<Tabs.Screen name="HomeTab" …>` (the function form: only a tap on the ALREADY focused tab pops the stack, and switching back to Home from another tab must keep working):
 
 ```tsx
         // A tap on the already-focused Home tab makes the stack popToTop (native-stack does it in the next
-        // frame unless the event was prevented). Under a presale status screen that is watching a buy which
-        // may still land, that would unmount the watcher — refused; with the same alert as Back while the
-        // buy is in flight. The open-buy registry is the backstop for any other way the screen could go.
+        // frame unless the event was prevented). While a presale buy is being prepared, sent or checked on a
+        // status screen the user is still on, that would unmount the watcher mid-buy — refused, with the same
+        // alert as Back (ruling O4: only while in flight). In any other state the tab pops; the open-buy
+        // registry gates the next buy, and a buy that lands later is recorded at the next settle (cold start
+        // or the next buy attempt).
         listeners={({navigation}) => ({
           tabPress: e => {
-            const watch = presaleBuyWatch();
-            if (watch === null || !navigation.isFocused()) {
+            if (!presaleBuyInFlight() || !navigation.isFocused()) {
               return;
             }
             e.preventDefault();
-            if (watch.inFlight) {
-              Alert.alert(BUY_BACK_BLOCKED_TITLE, BUY_BACK_BLOCKED_BODY);
-            }
+            Alert.alert(BUY_BACK_BLOCKED_TITLE, BUY_BACK_BLOCKED_BODY);
           },
         })}
 ```
 
-Test 4k (write it in Step 2 with the others; it passes before and after, and goes red under its mutation):
-
-```tsx
-  it('4k: from another tab, the Home tab still switches back while a buy may land (only the focused-tab tap is refused)', async () => {
-    const {ref, go, view} = mount(true);
-    go('MainTabs');
-    go('PresaleBuyStatus', BUY);
-    setPresaleBuyWatch(WATCH, {inFlight: false});
-    go('MainTabs', {screen: 'PortfolioTab'});
-    fireEvent.press(view.getByText('Home'));
-    await settle();
-    const tabs = findNested(ref.getRootState(), 'MainTabs') as NavigationState;
-    expect(tabs.routes[tabs.index]?.name).toBe('HomeTab');
-    expect(homeRoutes(ref)).toEqual(['Dashboard', 'PresaleBuyStatus']);
-  });
-```
-
-(If `PortfolioScreen` cannot render under this file's mocks, mock it as the other screens are mocked: `jest.mock('../../screens/PortfolioScreen', () => ({PortfolioScreen: () => null}))` with the path the Navigator imports it from.)
-
 - [ ] **Step 5: Run to verify they pass**
 
-Run: `npx jest src/app/__tests__ src/screens/presale --forceExit` — expected: PASS (wiring: 7; resend: 26; presaleRoutes unchanged).
+Run: `npx jest src/app/__tests__ src/screens/presale --forceExit` — expected: PASS (wiring: 7; resend: 30; presaleRoutes unchanged).
 Run: `npx tsc --noEmit` — expected: no output.
 
 - [ ] **Step 6: Mutation checks**
@@ -2398,11 +2709,12 @@ Run: `npx tsc --noEmit` — expected: no output.
 | screen: `IN_FLIGHT` without `'checking'` | 4b |
 | screen: handler calls `leave()` instead of `done()` | 4c (`onClose`) |
 | screen: delete `if (!isFocused) return;` | 4d |
+| screen: delete the `if (isFocused) setLeft(false)` effect | 4l |
 | Navigator: delete `isFocused={isFocused}` | **4g** |
 | Navigator: `onClose={() => navigation.navigate('Dashboard')}` | 4f |
 | Navigator: `onDashboard={() => navigation.popTo('Dashboard')}` | 4e, 4g |
-| Navigator: delete `e.preventDefault();` | 4i, 4j |
-| Navigator: `if (watch.inFlight)` → always alert | 4j |
+| Navigator: delete `e.preventDefault();` | 4i |
+| Navigator: delete `!presaleBuyInFlight() ||` (refuse always) | 4h, 4j |
 | Navigator: delete `|| !navigation.isFocused()` | 4k |
 
 - [ ] **Step 7: Commit**
@@ -2412,9 +2724,9 @@ git add src/screens/presale/PresaleBuyStatusScreen.tsx src/screens/presale/__tes
 git commit -m "fix(presale): a buy that may still land cannot be dropped by Back or by the Home tab
 
 Back is refused with an alert while the buy is prepared, sent or checked;
-otherwise it is Done. Done keeps the screen (watching, never signing) where a
-buy may still land and pops to the dashboard after a final result. A tap on
-the focused Home tab no longer pops the stack under a watching status screen.
+otherwise it is Done. Done keeps the screen (watching, never signing) while it
+still watches a buy that may land and pops to the dashboard otherwise. A tap
+on the focused Home tab no longer pops the stack while a buy is in flight.
 The Back listener exists only while the screen is focused; iOS swipe is off.
 
 <TRAILER>"
@@ -2428,7 +2740,7 @@ The Back listener exists only while the screen is focused; iOS swipe is off.
 - Modify: `src/screens/presale/PresaleBuyConfirmScreen.tsx`
 - Test: `src/screens/presale/__tests__/PresaleBuyConfirmScreen.openBuy.test.tsx` (create)
 
-**Interfaces — Consumes:** `settleOpenBuys()` (Task 2); copy `BUY_EARLIER_OPEN_TITLE`, `BUY_EARLIER_OPEN`, `BUY_EARLIER_ARRIVED_TITLE`, `BUY_EARLIER_ARRIVED`, `BUY_SOLSCAN_LINK` (Task 3). **Produces:** testIDs `presale-confirm-earlier` (the notice), `presale-confirm-earlier-solscan`.
+**Interfaces — Consumes:** `settleOpenBuys(buyer)` (Task 2); copy `BUY_EARLIER_OPEN_TITLE`, `BUY_EARLIER_OPEN`, `BUY_EARLIER_ARRIVED_TITLE`, `BUY_EARLIER_ARRIVED`, `BUY_SOLSCAN_LINK` (Task 3). **Produces:** testIDs `presale-confirm-earlier` (the notice), `presale-confirm-earlier-solscan`.
 
 Why here as well as in the status screen: the user is told BEFORE the biometric prompt, on the screen where they decide. The status screen's own check (Task 3, step 2 of the pre-sign part) stays as the gate that cannot be bypassed.
 
@@ -2499,7 +2811,7 @@ beforeEach(() => {
   mockAuth.mockClear();
   mockNavigate.mockClear();
   mockRecord.mockClear();
-  usePresaleOpenBuyStore.setState({buys: []});
+  usePresaleOpenBuyStore.setState({buys: [], recorded: []});
   useWalletStore.setState({publicKey: BUYER});
 });
 
@@ -2580,7 +2892,7 @@ In `handleConfirm`, directly after `setAuthorizing(true);` and BEFORE `const aut
 ```ts
     // presale-buy-resend (I3): a buy signed earlier — another status screen, or before the app was closed —
     // that the chain has not answered for. Nothing is authorised over it. Bounded; never throws.
-    const settled = await settleOpenBuys();
+    const settled = publicKey ? await settleOpenBuys(publicKey) : {landed: [], open: []};
     if (settled.open.length > 0 || settled.landed.length > 0) {
       setEarlier(
         settled.open.length > 0
@@ -2625,7 +2937,7 @@ Run: `npx jest src/screens/presale --forceExit` — PASS. `npx tsc --noEmit` —
 |---|---|
 | delete the `if (settled.open.length > 0 || …) { … return; }` block | 5a, 5b |
 | condition without `settled.landed.length > 0` | 5b |
-| move the `settleOpenBuys()` block below `rootNav.navigate('UnlockSend', …)` | 5a (`mockNavigate`) |
+| move the `settleOpenBuys(…)` block below `rootNav.navigate('UnlockSend', …)` | 5a (`mockNavigate`) |
 | do not `setAuthorizing(false)` | 5a (button), 5b (second tap) |
 
 - [ ] **Step 6: Commit**
@@ -2637,6 +2949,194 @@ git commit -m "fix(presale): the confirm screen refuses to authorise over an ear
 Before the biometric prompt it asks the chain about every open buy in the
 registry. One that may still land, or that has just arrived, stops the
 authorisation with the reason and a Solscan link.
+
+<TRAILER>"
+```
+
+---
+
+### Task 5b: A buy that landed while nothing watched is recorded from the dashboard; a wipe forgets the registry
+
+Rulings: O5 — one bounded settle (signature-status look-up) on dashboard mount when this wallet has an open buy, so a buy that landed after an app kill is recorded at the next cold start without a new purchase. It runs on MOUNT only (ruling: no settle on focus): after the Home tab popped a left status screen the dashboard is already mounted, so such a buy is recorded at the next cold start or the next buy attempt, whichever comes first. Re-review R5 — a wallet wipe resets the registry in memory (the disk is cleared by `clearAllStores()` already; the in-memory store would write itself back).
+
+**Files:**
+- Modify: `src/hooks/usePresaleSync.ts`, `src/hooks/__tests__/usePresaleSync.test.tsx`
+- Modify: `src/screens/settings/WipeWalletScreen.tsx`, `src/screens/settings/__tests__/WipeWalletScreen.test.tsx`
+
+**Interfaces — Consumes:** `listOpenBuys(buyer)`, `settleOpenBuys(buyer)`, `resetOpenBuys()` (Task 2). **Produces:** nothing new; no UI.
+
+- [ ] **Step 1: Write the failing tests**
+
+`src/hooks/__tests__/usePresaleSync.test.tsx` — add next to the other `jest.mock` calls:
+
+```tsx
+const mockListOpen = jest.fn((_buyer: string): Array<{signature: string}> => []);
+const mockSettle = jest.fn(async (_buyer: string) => ({landed: [] as Array<{signature: string}>, open: [] as Array<{signature: string}>}));
+jest.mock('../../modules/presale/openBuys', () => ({
+  listOpenBuys: (buyer: string) => mockListOpen(buyer),
+  settleOpenBuys: (buyer: string) => mockSettle(buyer),
+}));
+const ADDRESS = '7iQkaB129HR4mWZ8tNxF6jqLK3sP8eM2vRgCd4Y7abcd'; // the mocked wallet store's publicKey
+```
+
+(`beforeEach(() => jest.clearAllMocks())` keeps the implementations: the default stays "nothing open".) Append:
+
+```tsx
+describe('presale-buy-resend (ruling O5): open buys are settled once when the dashboard mounts', () => {
+  const view = (qc: QueryClient) => (
+    <QueryClientProvider client={qc}>
+      <Probe />
+    </QueryClientProvider>
+  );
+  afterEach(() => {
+    // persistent implementations are used below — put the "nothing open" defaults back
+    mockListOpen.mockImplementation(() => []);
+    mockSettle.mockImplementation(async () => ({landed: [], open: []}));
+  });
+
+  it('5d (Review Focus 3): this wallet has an open buy that STAYS open → exactly ONE settle for this wallet, however often the hook re-renders', async () => {
+    mockPresale = true;
+    mockListOpen.mockImplementation(() => [{signature: 'A'}]); // persistent: every call says "one is open"
+    mockSettle.mockImplementation(async () => ({landed: [], open: [{signature: 'A'}]}));
+    const qc = new QueryClient({defaultOptions: {queries: {retry: false}}});
+    const r = render(view(qc));
+    await waitFor(() => expect(mockSettle).toHaveBeenCalledTimes(1));
+    expect(mockSettle).toHaveBeenCalledWith(ADDRESS);
+    expect(mockListOpen).toHaveBeenCalledWith(ADDRESS);
+    // the stats, allocation and TGE queries resolve and re-render the hook; then one explicit re-render with
+    // the SAME client (a new client would change the effect's dependency and re-run it by design)
+    await waitFor(() => {
+      expect(mockStats).toHaveBeenCalled();
+      expect(mockOnChain).toHaveBeenCalled();
+      expect(mockTge).toHaveBeenCalled();
+    });
+    r.rerender(view(qc));
+    await new Promise(res => setTimeout(res, 50));
+    expect(mockSettle).toHaveBeenCalledTimes(1); // once per mount — a settle on every render would be 2+
+    r.unmount();
+  });
+
+  it('5h: the settle finds that the buy landed → the allocation is read again', async () => {
+    mockPresale = true;
+    mockListOpen.mockImplementation(() => [{signature: 'A'}]);
+    mockSettle.mockImplementation(async () => ({landed: [{signature: 'A'}], open: []}));
+    const qc = new QueryClient({defaultOptions: {queries: {retry: false}}});
+    const r = render(view(qc));
+    await waitFor(() => expect(mockSettle).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockOnChain.mock.calls.length).toBeGreaterThanOrEqual(2));
+    r.unmount();
+  });
+
+  it('5e: nothing open → the chain is not asked at all', async () => {
+    mockPresale = true;
+    const r = mount();
+    await waitFor(() => expect(mockStats).toHaveBeenCalled());
+    expect(mockSettle).not.toHaveBeenCalled();
+    r.unmount();
+  });
+
+  it('5f: a build without presale (devnet) → the registry is not even consulted', async () => {
+    mockPresale = false;
+    mockListOpen.mockImplementation(() => [{signature: 'A'}]);
+    const r = mount();
+    await new Promise(res => setTimeout(res, 50));
+    expect(mockListOpen).not.toHaveBeenCalled();
+    expect(mockSettle).not.toHaveBeenCalled();
+    r.unmount();
+  });
+});
+```
+
+(`render` must be imported from `@testing-library/react-native` in this file — it already is. 5d would also pass with a hook that settled twice only if the second call were deduplicated; it is not: `mockSettle` counts calls.)
+
+`src/screens/settings/__tests__/WipeWalletScreen.test.tsx` — add with the other mocks:
+
+```tsx
+const mockResetOpenBuys = jest.fn();
+jest.mock('../../../modules/presale/openBuys', () => ({resetOpenBuys: () => mockResetOpenBuys()}));
+```
+
+add `fireEvent, waitFor` to the `@testing-library/react-native` import, and append:
+
+```tsx
+describe('WipeWalletScreen — presale-buy-resend (re-review R5)', () => {
+  it('5g: a wipe resets the open-buy registry in memory (it would otherwise gate, and write itself back for, the next wallet)', async () => {
+    mockResetOpenBuys.mockClear();
+    const {getByTestId} = render(<WipeWalletScreen />);
+    fireEvent.changeText(getByTestId('delete-input'), 'DELETE');
+    fireEvent.press(getByTestId('wipe-button'));
+    await waitFor(() => expect(mockResetOpenBuys).toHaveBeenCalledTimes(1));
+  });
+});
+```
+
+(The confirm word is the screen's `CONFIRM_WORD`; read it in `WipeWalletScreen.tsx` and type that. If the real `clearAllStores()` throws under Jest in this suite, mock `'../../../store/mmkv/instances'` with `clearAllStores: jest.fn()` — the assertion is about the reset call.)
+
+- [ ] **Step 2: Run to verify they fail**
+
+Run: `npx jest src/hooks/__tests__/usePresaleSync.test.tsx src/screens/settings/__tests__/WipeWalletScreen.test.tsx --forceExit`
+Expected: 5d and 5h FAIL (settle never called), 5g FAIL. 5e, 5f PASS already (controls); the two existing sync tests still pass.
+
+- [ ] **Step 3: Implement**
+
+`src/hooks/usePresaleSync.ts` — imports: `import {useQuery} from '@tanstack/react-query';` → `import {useQuery, useQueryClient} from '@tanstack/react-query';`, and add `import {listOpenBuys, settleOpenBuys} from '../modules/presale/openBuys';`.
+
+Inside `usePresaleSync`, after the `setTgeTimestamp` line add `const queryClient = useQueryClient();`, and after the `tgeQ` query add:
+
+```ts
+  // presale-buy-resend (ruling O5): a presale buy that was signed and whose outcome was never seen — the app
+  // was closed, or its status screen was left — is settled once when the dashboard mounts: recorded with the
+  // coordinator if it landed, forgotten if it can no longer land. Bounded by timeouts, never throws, and it
+  // asks the chain nothing when this wallet has no open buy.
+  useEffect(() => {
+    if (!presale || address == null || listOpenBuys(address).length === 0) {
+      return;
+    }
+    let cancelled = false;
+    void settleOpenBuys(address).then(settled => {
+      if (!cancelled && settled.landed.length > 0) {
+        queryClient.invalidateQueries({queryKey: ['presaleAllocation']}).catch(() => undefined);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [presale, address, queryClient]);
+```
+
+`src/screens/settings/WipeWalletScreen.tsx` — add `import {resetOpenBuys} from '../../modules/presale/openBuys';` and, in `handleWipe`, directly after `useShieldedStore.getState().reset();`:
+
+```ts
+      // the presale open-buy registry belongs to the wallet being wiped: left in memory it would gate the
+      // next wallet and write itself back to storage
+      resetOpenBuys();
+```
+
+- [ ] **Step 4: Run to verify they pass**
+
+Run: `npx jest src/hooks src/screens/settings --forceExit` — PASS. `npx tsc --noEmit` — no output.
+
+- [ ] **Step 5: Mutation checks**
+
+| Mutation | Must go red |
+|---|---|
+| `usePresaleSync`: delete the new effect | 5d, 5h |
+| …: remove `listOpenBuys(address).length === 0` from the guard | 5e |
+| …: remove `!presale ||` from the guard | 5f |
+| …: delete the `invalidateQueries` call | 5h (allocation not re-read) |
+| …: remove the dependency array (the effect runs on every render) | 5d (2 or more settles) |
+| `WipeWalletScreen`: delete `resetOpenBuys();` | 5g |
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/hooks/usePresaleSync.ts src/hooks/__tests__/usePresaleSync.test.tsx src/screens/settings/WipeWalletScreen.tsx src/screens/settings/__tests__/WipeWalletScreen.test.tsx
+git commit -m "fix(presale): a buy that landed while nothing watched is recorded when the dashboard mounts
+
+One bounded settle on dashboard mount when this wallet has an open buy (none:
+no RPC call). A buy that landed after the app was closed, or after its status
+screen was left, is recorded without a new purchase. A wallet wipe resets the
+registry.
 
 <TRAILER>"
 ```
@@ -2791,7 +3291,7 @@ Write the printed suffix into the report; Step 3's `diff` uses the same `$SFX` (
 #23 — after the line `` `pending`: "Order pending" banner. `` insert one paragraph:
 
 ```
-Buy status — one signature, never bought twice (2026-11-29, owner-approved): one authorisation signs ONE transaction. Before it is signed: "Preparing your order…" / "Nothing has been sent yet" (CTA "Preparing…"). Signed, being handed to the network: "Sending your order…" / "It is signed and on its way to the network." (CTA "Sending…"). Accepted: "Order pending · Submitted to Solana mainnet · waiting for first confirmation". While its blockhash is valid the SAME signed transaction is re-sent every ~5 s; a new one is never signed automatically. The broadcast failed after signing → "May have been sent — checking" (warning; "The connection failed while sending. The network may still have this purchase, so it is not sent again while it can still arrive."; CTA "Checking…"; caption "Don't close the app · this takes up to about a minute"; no Retry, no Done). 90 s unconfirmed → "Taking longer than usual" / "It has not been confirmed yet." (Solscan link, Done). No answer from the network for 120 s → "Can't reach the network" / "This purchase may still arrive. Wait a few minutes, then check your allocation on the Presale screen before buying again." (Solscan link, Done only). Expired (30 blocks past its last valid block) and not found in history → Purchase failed · "Transaction expired — the network didn't include it in time. No funds were sent. Tap Retry." or, after a failed broadcast, "It did not reach the network in time and can no longer arrive. No funds were sent. Tap Retry to buy again." (Retry + Done). A Retry first asks whether the earlier attempt arrived: arrived → Purchase complete; could not be asked → "Could not check yet" · "Could not check whether the earlier attempt arrived — nothing new was signed. Try again in a moment."; then "Trying again…". An earlier purchase (another screen, or before the app was closed) that may still arrive → "An earlier purchase is still being checked" · "It may still arrive, so nothing new was signed. Try again in a moment."; one that has arrived → "An earlier purchase has arrived" · "Nothing new was signed. Check your allocation on the Presale screen before buying again." — the same two notices appear on the confirm screen above "Confirm & Buy", before the biometric prompt. Done: where a purchase may still arrive (slow, can't reach, could not check) the screen stays open underneath, keeps checking and records the purchase if it arrives, but never signs again ("This purchase was closed before it finished, so it is not sent again from here. Wait a few minutes, then check your allocation on the Presale screen before buying again."); after Purchase complete or a definite failure Done returns to the dashboard and the buy screens are gone. The failed state's second button is "Done" (was "Cancel"). Back: refused with an alert ("Purchase in progress" · "Stay on this screen until the result is shown. Leaving now could let the same purchase be made twice.") while preparing / sending / pending / checking; otherwise Back = Done. Tapping the Home tab while a purchase may still arrive does not leave the screen (same alert while in progress). iOS swipe off.
+Buy status — one signature, never bought twice (2026-11-29, owner-approved): one authorisation signs ONE transaction. Before it is signed: "Preparing your order…" / "Nothing has been sent yet" (CTA "Preparing…"). Signed, being handed to the network: "Sending your order…" / "It is signed and on its way to the network." (CTA "Sending…"). Accepted: "Order pending · Submitted to Solana mainnet · waiting for first confirmation". While its blockhash is valid the SAME signed transaction is re-sent every ~5 s; a new one is never signed automatically. The broadcast failed after signing → "May have been sent — checking" (warning; "The connection failed while sending. The network may still have this purchase, so it is not sent again while it can still arrive."; CTA "Checking…"; caption "Don't close the app · this takes up to about a minute"; no Retry, no Done). 90 s unconfirmed → "Taking longer than usual" / "It has not been confirmed yet." (Solscan link, Done). No answer from the network for 120 s → "Can't reach the network" / "This purchase may still arrive. Wait a few minutes, then check your allocation on the Presale screen before buying again." (Solscan link, Done only). Expired (30 blocks past its last valid block) and not found in history → Purchase failed · "Transaction expired — the network didn't include it in time. No funds were sent. Tap Retry." or, after a failed broadcast, "It did not reach the network in time and can no longer arrive. No funds were sent. Tap Retry to buy again." (Retry + Done). A Retry first asks whether the earlier attempt arrived: arrived → Purchase complete; could not be asked → "Could not check yet" · "Could not check whether the earlier attempt arrived — nothing new was signed. Try again in a moment."; then "Trying again…". An earlier purchase (another screen, or before the app was closed) that may still arrive → "An earlier purchase is still being checked" · "It may still arrive, so nothing new was signed. Try again in a moment."; one that has arrived → "An earlier purchase has arrived" · "Nothing new was signed. Check your allocation on the Presale screen before buying again." — the same two notices appear on the confirm screen above "Confirm & Buy", before the biometric prompt. Done: while the screen is still checking a purchase that may arrive (slow, can't reach) it stays open underneath, keeps checking and records the purchase if it arrives, but never signs again ("This purchase was closed before it finished, so it is not sent again from here. Wait a few minutes, then check your allocation on the Presale screen before buying again."); after Purchase complete, any failure, "Could not check yet" or an "earlier purchase" notice Done returns to the dashboard and the buy screens are gone. A purchase that arrives while no screen is checking it (the app was closed, the screen was left) is recorded the next time the app starts or a purchase is started; nothing is shown for it. "Could not check yet" and the two "earlier purchase" notices are not failures: they show the amber warning ring (as "Taking longer than usual"), never the red X; the two "earlier purchase" notices show no "You buy" figure and no Tx hash of the new order (nothing was signed for it) — only a separate link "View the earlier purchase on Solscan →". The failed state's second button is "Done" (was "Cancel"). Back: refused with an alert ("Purchase in progress" · "Stay on this screen until the result is shown. Leaving now could let the same purchase be made twice.") while preparing / sending / pending / checking; otherwise Back = Done. Tapping the Home tab while a purchase is in progress (preparing / sending / pending / checking) does not leave the screen (same alert); in any other state it returns to the dashboard as usual. iOS swipe off.
 ```
 
 #21 — append to its dated notes one line:
@@ -2803,7 +3303,7 @@ Back after Done (2026-11-29): #21 handles Back only while it is the screen on to
 - [ ] **Step 3: `index.html`**
 
 - #23 state list (the `<ul>` with the `23a … 23f` bullets): the `23b` bullet says `"Done" secondary` on pending — that contradicts "no Done while in flight". Change that phrase to `no button while pending (disabled "Order pending…" CTA) · "Done" appears only on slow / can't reach / failed / complete`, and add one `<li>` after it in the house style of #21's `1b` bullet (bold lead, `<i>(2026-11-29)</i>`, `·` separators) carrying the content of Step 2's #23 paragraph.
-- "(F) Android-specific": replace the bullet `Predictive back ENABLED on 23a, 23c, 23d · disabled during in-flight broadcast (handled inside #20 / #21 chain, not here)` with `Predictive back ENABLED on 23a, 23c, 23d · buy status screen <i>(2026-11-29)</i>: refused with an alert while preparing / sending / pending / checking, otherwise Back = Done · the Home tab does not pop the stack while a purchase may still arrive · handled by the status screen and the tab navigator (it is not #21)`; make the matching edit in the "Predictive back parity" bullet.
+- "(F) Android-specific": replace the bullet `Predictive back ENABLED on 23a, 23c, 23d · disabled during in-flight broadcast (handled inside #20 / #21 chain, not here)` with `Predictive back ENABLED on 23a, 23c, 23d · buy status screen <i>(2026-11-29)</i>: refused with an alert while preparing / sending / pending / checking, otherwise Back = Done · the Home tab does not pop the stack while a purchase is in progress (preparing / sending / pending / checking) · handled by the status screen and the tab navigator (it is not #21)`; make the matching edit in the "Predictive back parity" bullet.
 - "(F)": the bullet `23b background polling continues even if app backgrounded · WorkManager …` describes something that is not built. Do not change it; list it in the report as a design/implementation gap that predates this work.
 - #21 notes: add one `<li>` with Step 2's #21 line.
 
@@ -2830,7 +3330,7 @@ npx jest --forceExit
 TZ=UTC /usr/bin/node node_modules/.bin/jest --forceExit --maxWorkers=3
 ```
 
-Expected: `tsc` no output · lint `✖ 141 problems (0 errors, 141 warnings)` (baseline, main 645bdc1, 2026-11-29; the two new `eslint-disable-line react-hooks/exhaustive-deps` carry their reason; a higher count = a new warning: fix it) · TGE gate exits 0 · both jest runs (Node 24 via `npx`, Node 22 via `/usr/bin/node`) all green — read the summary line. New tests: module 10, registry 11, status screen 26, confirm 3, wiring 8, #21 1.
+Expected: `tsc` no output · lint `✖ 141 problems (0 errors, 141 warnings)` (baseline, main 645bdc1, 2026-11-29; the two new `eslint-disable-line react-hooks/exhaustive-deps` carry their reason; a higher count = a new warning: fix it) · TGE gate exits 0 · both jest runs (Node 24 via `npx`, Node 22 via `/usr/bin/node`) all green — read the summary line. New tests: module 10, registry 15, status screen 30, confirm 3, dashboard settle 4, wipe 1, wiring 8, #21 1.
 
 Do not run `npx prettier --write`.
 
@@ -2838,7 +3338,7 @@ Do not run `npx prettier --write`.
 
 Facts: presale routes exist only when `isPresaleEnabled()` (`src/constants/chain.ts`, mainnet build); the status screen mounts only after an authorised buy and then calls the real signer. There is no fault switch, and none is to be added.
 
-**Stay on Jest only — say so in the PR body in these words:** "May have been sent — checking" after an accepted-then-lost broadcast, the expiry look-ups, adoption, "Can't reach the network", the registry across an app restart, the earlier-purchase notices.
+**Stay on Jest only — say so in the PR body in these words:** "May have been sent — checking" after an accepted-then-lost broadcast, the expiry look-ups, adoption, "Can't reach the network", the registry across an app restart, the dashboard's settle, the earlier-purchase notices.
 
 **(a) Airplane mode, minimum amount — signs nothing.** With a funded mainnet wallet: Presale → type the on-chain minimum (so that a slip is a small, legitimate purchase) → reach the confirm screen and wait for "Confirm & Buy" (the simulation needs the network) → switch airplane mode ON → Confirm & Buy → authorise. The signer needs the referrer read and `getLatestBlockhash` before `tx.sign`, so offline nothing is signed. Check, in order:
 1. "Preparing your order…" / "Nothing has been sent yet", CTA "Preparing…".
@@ -2864,13 +3364,13 @@ Gate outputs verbatim; every mutation table with red/green per row; the result o
 
 ## Owner — still open
 
-- **O1 (copy, new in r2, not yet approved):** "Sending your order…" / "It is signed and on its way to the network."; "An earlier purchase is still being checked" / "It may still arrive, so nothing new was signed. Try again in a moment."; "An earlier purchase has arrived" / "Nothing new was signed. Check your allocation on the Presale screen before buying again."
-- **O2 (behaviour, D12):** the app no longer tries a second and third time by itself; after about a minute without a confirmation the user sees "Transaction expired" and taps Retry. This is the answer to review I4; say if automatic re-signing should stay instead.
-- **O3 (D11):** the Home tab is refused (not hidden) while a purchase may still arrive.
+- **O1 (copy, new since r2, not yet approved):** "Sending your order…" / "It is signed and on its way to the network." / CTA "Sending…"; "An earlier purchase is still being checked" / "It may still arrive, so nothing new was signed. Try again in a moment."; "An earlier purchase has arrived" / "Nothing new was signed. Check your allocation on the Presale screen before buying again."; new in r4: the link "View the earlier purchase on Solscan →" under those two notices.
+- **O2 (behaviour, D12):** the app no longer tries a second and third time by itself; after about a minute without a confirmation the user sees "Transaction expired" and taps Retry. The re-review agrees; say if automatic re-signing should stay instead.
+
+Ruled: O3 (refuse the Home tab, do not hide it), O4 (only while in flight), O5 (one settle on dashboard mount).
 
 ## Unsettled
 
-- **U1:** whether `POST /solana/purchase` dedupes on `txHash` server-side (coordinator repo). The client now sends at most once per signature per device.
-- **U2:** test 4h depends on the tab bar and the frame-deferred `popToTop` working under Jest; the plan makes it an explicit stop-and-report check instead of assuming it.
-- **U3:** `zustand` `persist.rehydrate()` may be async in the installed version (test 2c says what to do).
+- **U1:** whether `POST /solana/purchase` dedupes on `txHash` server-side (coordinator repo). The client sends at most once per signature per device; U1 decides whether a failed POST may ever be retried (Known limits, R8).
 - **U4:** Send #21 keeps unbounded reads and automatic re-signing (Known limits) — a follow-up, not this PR.
+- Tasks 3–6 and 5b have been reviewed from the plan text only; none of their code or tests has been run (the re-reviews ran Tasks 1–2, the 4e/4g/4h instruments and a tsc probe of the `broadcast` pattern). The r3 re-review's suggestion stands: before execution starts, apply the plan in a scratch extract and run tsc + the new suites.
