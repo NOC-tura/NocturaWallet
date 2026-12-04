@@ -31,6 +31,8 @@ import {
   setPresaleBuyInFlight,
   EXPIRY_MARGIN_BLOCKS,
   listOpenBuys,
+  beginUnregisteredSign,
+  unregisteredSignPending,
 } from '../../modules/presale/openBuys';
 import type {PresalePurchaseRecord} from '../../../core/presale/record';
 import {
@@ -269,8 +271,8 @@ export function PresaleBuyStatusScreen({
   /**
    * The lock between the registry gate and onSigned (task-4 review): a signer that has started but whose buy is
    * not in the registry yet. The stage cannot be that lock — on a Retry the signer starts in the same task as
-   * the gate, before the "submitting" render is committed, while the screen still shows "Purchase failed" with
-   * Done, and the stage-driven flag is still false. Set synchronously with the signer; cleared when the buy is
+   * the gate, before the passive effects of the "submitting" render run: the stage-driven flag is still false
+   * and the Back listener and a queued Done tap are still the "failed" render's (close). Set synchronously with the signer; cleared when the buy is
    * watched (it is in the registry, or the signer has returned) or the signer ends. While it is set, the Home tab
    * (a second key in the same flag), Back and Done are all refused.
    */
@@ -379,6 +381,12 @@ export function PresaleBuyStatusScreen({
         fail(BUY_EARLIER_OPEN, {title: BUY_EARLIER_OPEN_TITLE});
         return;
       }
+      // …and a signer that has started (on any screen, mounted or not) whose buy is not in the registry yet:
+      // it may still sign — refused exactly as over an open buy (it has no signature to link to yet)
+      if (unregisteredSignPending()) {
+        fail(BUY_EARLIER_OPEN, {title: BUY_EARLIER_OPEN_TITLE});
+        return;
+      }
       // 3. The user left this screen with Done: it never signs again.
       if (signingStopped.current) {
         fail(BUY_LEFT_NOT_REBOUGHT, {retry: false});
@@ -393,6 +401,8 @@ export function PresaleBuyStatusScreen({
       const sign = () =>
         new Promise<SignedBuy>((resolve, reject) => {
           let registered = false;
+          /** the module-level marker (openBuys) — released when the buy is registered or the signer settles */
+          let releaseUnregistered: () => void = () => undefined;
           type Signed = {signature: string; lastValidBlockHeight: number; effectiveReferrerAddress: string | null; rawTransaction?: Uint8Array};
           const recordOf = (s: Signed): PresalePurchaseRecord => ({
             txHash: s.signature,
@@ -419,6 +429,7 @@ export function PresaleBuyStatusScreen({
             const record = recordOf(s);
             // the registry first: if it cannot be written, the signer is stopped before its first broadcast
             addOpenBuy({signature: s.signature, lastValidBlockHeight: s.lastValidBlockHeight, record});
+            releaseUnregistered(); // in the registry: the registry gates from here
             watch(s, record);
           };
           /**
@@ -434,13 +445,21 @@ export function PresaleBuyStatusScreen({
               watch(s, recordOf(s));
             }
           };
+          // the marker, the lock and the guard in the same synchronous block as the gate above (no await between)
+          releaseUnregistered = beginUnregisteredSign();
           submitInFlight.current = true;
           lockSigner(true);
           setSignerRunning(true);
           const opts = {onSigned: register};
-          const signing = isSol
-            ? submitPresaleBuySol!(units, scheme, opts)
-            : submitPresaleBuyStablecoin!(paymentToken, units, scheme, opts);
+          let signing: ReturnType<typeof SubmitPresaleBuySol>;
+          try {
+            signing = isSol
+              ? submitPresaleBuySol!(units, scheme, opts)
+              : submitPresaleBuyStablecoin!(paymentToken, units, scheme, opts);
+          } catch (e) {
+            // a signer that throws synchronously goes through the same chain: rejected, released (review M1)
+            signing = Promise.reject(e);
+          }
           signing
             .then(
               accepted => {
@@ -461,6 +480,7 @@ export function PresaleBuyStatusScreen({
               },
             )
             .finally(() => {
+              releaseUnregistered(); // NEVER at unmount: only registered (above) or settled (here)
               submitInFlight.current = false;
               lockSigner(false);
               setSignerRunning(false);
@@ -658,7 +678,7 @@ export function PresaleBuyStatusScreen({
       return true;
     });
     return () => sub.remove();
-  }, [isFocused, inFlight, mayLand, onDashboard, onClose]); // eslint-disable-line react-hooks/exhaustive-deps -- done() only wraps onDashboard / onClose and reads mayLand
+  }, [isFocused, inFlight, mayLand, onDashboard, onClose]); // eslint-disable-line react-hooks/exhaustive-deps -- done() only wraps onDashboard / onClose, reads mayLand, and reads the signerUnregistered ref (a ref needs no dep)
 
   // ── Derived display values ─────────────────────────────────────────────────
   const truncatedSig =

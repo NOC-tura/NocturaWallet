@@ -39,6 +39,9 @@ import {
   resetOpenBuys,
   setPresaleBuyInFlight,
   presaleBuyInFlight,
+  beginUnregisteredSign,
+  unregisteredSignPending,
+  resetUnregisteredSignsForTests,
   EXPIRY_MARGIN_BLOCKS,
   RECORDED_MEMORY,
 } from '../openBuys';
@@ -286,4 +289,28 @@ it('2s (review M6): a payload written under another version still reaches the me
   usePresaleOpenBuyStore.persist.rehydrate();
   expect(listOpenBuys(ME)).toEqual([good]);
   expect(usePresaleOpenBuyStore.getState().recorded).toEqual(['X']);
+});
+
+describe('the unregistered-sign marker (Task 4 fix round 1, W1)', () => {
+  beforeEach(() => resetUnregisteredSignsForTests());
+
+  it('pending from begin until EVERY started signer has released; a release is idempotent and releases only its own sign', () => {
+    expect(unregisteredSignPending()).toBe(false);
+    const a = beginUnregisteredSign();
+    const b = beginUnregisteredSign();
+    expect(unregisteredSignPending()).toBe(true);
+    a();
+    a(); // twice (registered, then settled): must not release b
+    expect(unregisteredSignPending()).toBe(true);
+    b();
+    expect(unregisteredSignPending()).toBe(false);
+  });
+
+  it('a wipe (resetOpenBuys) does not release it: the signer still runs and may still sign', () => {
+    const a = beginUnregisteredSign();
+    resetOpenBuys();
+    expect(unregisteredSignPending()).toBe(true);
+    a();
+    expect(unregisteredSignPending()).toBe(false);
+  });
 });

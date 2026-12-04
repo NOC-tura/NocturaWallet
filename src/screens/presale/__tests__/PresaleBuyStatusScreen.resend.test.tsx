@@ -42,7 +42,14 @@ import {PresaleBuyStatusScreen} from '../PresaleBuyStatusScreen';
 import {useWalletStore} from '../../../store/zustand/walletStore';
 import {useReferralCaptureStore} from '../../../store/zustand/referralCaptureStore';
 import {usePresaleOpenBuyStore} from '../../../store/zustand/presaleOpenBuyStore';
-import {addOpenBuy, listOpenBuys, settleOpenBuys, presaleBuyInFlight} from '../../../modules/presale/openBuys';
+import {
+  addOpenBuy,
+  listOpenBuys,
+  settleOpenBuys,
+  presaleBuyInFlight,
+  unregisteredSignPending,
+  resetUnregisteredSignsForTests,
+} from '../../../modules/presale/openBuys';
 
 const {SendMaybeSentError} = jest.requireActual('../../../modules/solana/landedSignature') as typeof import('../../../modules/solana/landedSignature');
 const {BackHandler, Alert} = jest.requireActual('react-native') as typeof import('react-native');
@@ -117,6 +124,7 @@ beforeEach(() => {
   mockResend.mockReset().mockResolvedValue('x');
   mockRecord.mockClear();
   usePresaleOpenBuyStore.setState({buys: [], recorded: []});
+  resetUnregisteredSignsForTests();
   useWalletStore.setState({publicKey: BUYER});
   useReferralCaptureStore.getState().clearCapturedReferrer();
   backHandlers = [];
@@ -768,7 +776,11 @@ describe('Back — a buy in flight cannot be dropped; otherwise Back is Done', (
     await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
     jumpClock(91_000);
     await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
-    expect(pressBack()).toBe(true);
+    let handled: boolean | null | undefined;
+    act(() => {
+      handled = pressBack(); // leave() → setLeft: a state update
+    });
+    expect(handled).toBe(true);
     expect(r.onDashboard).toHaveBeenCalledTimes(1);
     expect(r.onClose).not.toHaveBeenCalled();
     mockStatus.mockResolvedValue(confirmed(2));
@@ -830,13 +842,16 @@ describe('Back — a buy in flight cannot be dropped; otherwise Back is Done', (
 });
 
 describe('task-4 review concern — the lock holds from the moment the signer starts', () => {
-  it('4m: a Retry signer that starts before the "submitting" commit (the old "failed" render still on screen) — the Home-tab flag is already set, Back and the stale Done are refused; the lock ends with onSigned and with a pre-sign failure', async () => {
-    const atStart: {flag: boolean | null; back: unknown} = {flag: null, back: null};
+  it('4m: a Retry signer that starts before the "submitting" render\'s effects have run (the flag and the Back listener still hold the "failed" values) — the Home-tab flag is already set, Back and the stale Done are refused; the lock ends with onSigned and with a pre-sign failure', async () => {
+    const atStart: {flag: boolean | null; back: unknown; staleBack: boolean | null} = {flag: null, back: null, staleBack: null};
+    let failedBack: (() => boolean | null | undefined) | undefined;
     let staleDone: () => void = () => undefined;
     let release: () => void = () => undefined;
     mockSubmitSol
       .mockRejectedValueOnce(new Error('rpc down')) // before signing: nothing issued, the registry empty
       .mockImplementationOnce(async (...a: unknown[]) => {
+        // the window: the Back listener registered by the "failed" render is still the one installed
+        atStart.staleBack = failedBack !== undefined && backHandlers[backHandlers.length - 1] === failedBack;
         atStart.flag = presaleBuyInFlight();
         atStart.back = pressBack();
         staleDone(); // the still-rendered Done, tapped at signer start
@@ -848,6 +863,7 @@ describe('task-4 review concern — the lock holds from the moment the signer st
     const r = show();
     await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
     expect(presaleBuyInFlight()).toBe(false); // a pre-sign failure holds no lock
+    failedBack = backHandlers[backHandlers.length - 1];
     const handlerOf = (testID: string) => {
       let node: ReturnType<typeof r.getByTestId> | null = r.getByTestId(testID);
       while (node && typeof node.props.onPress !== 'function') node = node.parent;
@@ -856,11 +872,20 @@ describe('task-4 review concern — the lock holds from the moment the signer st
     staleDone = handlerOf('presale-status-done');
     const retryTap = handlerOf('presale-status-retry');
     expect(typeof staleDone).toBe('function');
-    // The tap as the device runs it — NOT inside act(): the Retry commit and the run effect go through the
-    // scheduler, and the "submitting" render lands in a later task. settleOpenBuys of an empty registry
-    // resolves in microtasks, so the signer starts while "Purchase failed" is still what is committed (as 3ad).
+    // The tap as the device runs it — NOT inside act(): the Retry render and the effects go through the
+    // scheduler. settleOpenBuys of an empty registry resolves in microtasks, so the signer starts before the
+    // passive effects of the "submitting" render run: the in-flight flag and the Back listener are still the
+    // "failed" render's (as 3ad), and a tap queued meanwhile still reaches the old Done.
+    // The deliberate un-act'ed tap: React reports it once ("not wrapped in act") — expected, asserted, silenced
+    // for this one call only.
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     retryTap();
+    const errors = errSpy.mock.calls.map(c => String(c[0]));
+    errSpy.mockRestore();
+    expect(errors.length).toBe(1);
+    expect(errors[0]).toMatch(/not wrapped in act/);
     await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
+    expect(atStart.staleBack).toBe(true); // the instrument: the signer did start inside the window
     expect(atStart.flag).toBe(true);
     expect(atStart.back).toBe(true);
     expect(alertSpy).toHaveBeenCalledTimes(2);
@@ -883,5 +908,84 @@ describe('task-4 review concern — the lock holds from the moment the signer st
     expect(presaleBuyInFlight()).toBe(true);
     r.unmount();
     expect(presaleBuyInFlight()).toBe(false);
+    expect(unregisteredSignPending()).toBe(true); // …but the gate's marker does not go with it (W1)
+  });
+});
+
+describe('fix round 1 — the gate marker outlives the screen (W1), a synchronous throw releases everything (M1)', () => {
+  it('4o (W1): the screen unmounts mid-sign (session expiry); a new screen\'s gate refuses ("still being checked", nothing signed) until the old signer settles — a reject releases the marker, then Retry signs', async () => {
+    let rejectA: (e: Error) => void = () => undefined;
+    mockSubmitSol
+      .mockImplementationOnce(() => new Promise((_res, rej) => (rejectA = rej)))
+      .mockImplementationOnce(signs('P2', 1000, null, 'never'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const a = show();
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(1));
+    a.unmount();
+    expect(unregisteredSignPending()).toBe(true);
+    const b = show();
+    await waitFor(() => expect(b.getByText('An earlier purchase is still being checked')).toBeTruthy());
+    expect(b.getByText('It may still arrive, so nothing new was signed. Try again in a moment.')).toBeTruthy();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    await act(async () => rejectA(new Error('keychain cancelled')));
+    expect(unregisteredSignPending()).toBe(false);
+    fireEvent.press(b.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(b.getByText('Sending your order…')).toBeTruthy());
+    b.unmount();
+  });
+
+  it('4p (W1): the unmounted screen\'s signer registers its buy (onSigned) → the marker is released, and from then the registry gates the new screen', async () => {
+    let signA: () => void = () => undefined;
+    mockSubmitSol.mockImplementationOnce(async (...a: unknown[]) => {
+      await new Promise<void>(res => (signA = res));
+      return signs('P1', 1000, null, 'never')(...a);
+    });
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const a = show();
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(1));
+    a.unmount();
+    expect(unregisteredSignPending()).toBe(true);
+    await act(async () => signA());
+    expect(unregisteredSignPending()).toBe(false); // released by the registration, though the signer still runs
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
+    const b = show();
+    await waitFor(() => expect(b.getByText('An earlier purchase is still being checked')).toBeTruthy());
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    b.unmount();
+  });
+
+  it('4q (M1, Task 3 R2): a signer that throws synchronously → "Purchase failed", the lock, the flag and the marker are all released; Retry is enabled ("Retry", not "Sending…") and signs; Back closes', async () => {
+    mockSubmitSol
+      .mockImplementationOnce(() => {
+        throw new Error('sync boom');
+      })
+      .mockImplementationOnce(signs('P2', 1000, null, 'never'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    await waitFor(() => expect(r.getByTestId('presale-status-retry').props.accessibilityState?.disabled).toBe(false));
+    expect(r.getByText('Retry')).toBeTruthy();
+    expect(presaleBuyInFlight()).toBe(false);
+    expect(unregisteredSignPending()).toBe(false);
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
+    r.unmount();
+
+    // …and Back is not held by a lock nobody releases: it closes (a fresh registry: P2 above is open in it)
+    usePresaleOpenBuyStore.setState({buys: [], recorded: []});
+    mockSubmitSol.mockImplementationOnce(() => {
+      throw new Error('sync boom');
+    });
+    const b = show();
+    await waitFor(() => expect(b.getByText('Purchase failed')).toBeTruthy());
+    await waitFor(() => expect(b.getByTestId('presale-status-retry').props.accessibilityState?.disabled).toBe(false));
+    expect(pressBack()).toBe(true);
+    expect(b.onClose).toHaveBeenCalledTimes(1);
+    expect(alertSpy).not.toHaveBeenCalled();
+    b.unmount();
   });
 });

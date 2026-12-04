@@ -151,3 +151,33 @@ export function setPresaleBuyInFlight(owner: object, inFlight: boolean): void {
 export function presaleBuyInFlight(): boolean {
   return inFlightOwners.size > 0;
 }
+
+// ── "A signer has started but its buy is not in the registry yet" — read by every gate ──────────
+/**
+ * The registry gates a new signature only once a buy is IN it (onSigned). Between a gate and that moment a
+ * signer can run for a long time (the keychain, then the pre-sign reads) — and the screen that started it can
+ * be unmounted meanwhile (session expiry resets to Unlock). This marker outlives the screen: it is released
+ * only when the buy is registered or the signer settles (resolves, rejects or throws), NEVER at unmount.
+ * Every gate that would allow a new signature refuses while it is pending, exactly as over an open buy.
+ * Not per buyer: a signer that has not signed yet has no record — the cautious choice is to gate every wallet.
+ * Not cleared by resetOpenBuys (a wipe): the signer still runs and still may sign; it releases itself.
+ */
+const unregisteredSigns = new Set<object>();
+
+/** Call synchronously, right after the gate and before the signer starts. Returns the release (idempotent). */
+export function beginUnregisteredSign(): () => void {
+  const token = {};
+  unregisteredSigns.add(token);
+  return () => {
+    unregisteredSigns.delete(token);
+  };
+}
+
+export function unregisteredSignPending(): boolean {
+  return unregisteredSigns.size > 0;
+}
+
+/** Tests only: a signer mock that never settles would otherwise gate every later test in the file. */
+export function resetUnregisteredSignsForTests(): void {
+  unregisteredSigns.clear();
+}

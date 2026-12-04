@@ -87,10 +87,14 @@ const lastProps = () => mockPresaleStatusProps[mockPresaleStatusProps.length - 1
 const WATCH = {};
 const BUY = {paymentToken: 'SOL', amountBaseUnits: '1000000000'};
 
+let alertSpy: jest.SpyInstance;
 beforeEach(() => {
   mockPresaleStatusProps.length = 0;
   setPresaleBuyInFlight(WATCH, false);
+  alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
 });
+// restored here, not at the end of a test body: a failing test must not carry its calls into the next (review M5)
+afterEach(() => alertSpy.mockRestore());
 
 describe('presale buy status — what the navigator does around it', () => {
   it('4e: Done where a buy may still land (onDashboard) keeps the screen mounted under a new dashboard', () => {
@@ -133,7 +137,6 @@ describe('presale buy status — what the navigator does around it', () => {
   });
 
   it('4i (C1): while a buy is in flight, the focused Home tab is refused: the stack stays, the alert is shown', async () => {
-    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const {ref, go, view} = mount(true);
     go('MainTabs');
     go('PresaleBuyStatus', BUY);
@@ -142,11 +145,9 @@ describe('presale buy status — what the navigator does around it', () => {
     await settle();
     expect(homeRoutes(ref)).toEqual(['Dashboard', 'PresaleBuyStatus']);
     expect(alertSpy).toHaveBeenCalledWith('Purchase in progress', expect.stringMatching(/made twice/));
-    alertSpy.mockRestore();
   });
 
   it('4j (ruling O4): after Done on a slow buy (the screen kept under a new dashboard, nothing in flight) the Home tab pops as usual', async () => {
-    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const {ref, go, view} = mount(true);
     go('MainTabs');
     go('PresaleBuyStatus', BUY);
@@ -156,7 +157,6 @@ describe('presale buy status — what the navigator does around it', () => {
     await settle();
     expect(homeRoutes(ref)).toEqual(['Dashboard']);
     expect(alertSpy).not.toHaveBeenCalled();
-    alertSpy.mockRestore();
   });
 
   it('4k: from another tab, the Home tab still switches back while a buy is in flight (only the focused-tab tap is refused)', async () => {
