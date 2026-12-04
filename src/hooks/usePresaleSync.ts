@@ -1,5 +1,5 @@
 import {useEffect} from 'react';
-import {useQuery, useQueryClient} from '@tanstack/react-query';
+import {useQuery, useQueryClient, type QueryClient} from '@tanstack/react-query';
 import {PublicKey} from '@solana/web3.js';
 import {fetchPresaleStats, fetchUserAllocation} from '../modules/presale/presaleModule';
 import {fetchOnChainAllocation, fetchTgeTimestamp} from '../modules/presale/presaleBuyModule';
@@ -27,6 +27,19 @@ async function resolveAllocation(
     // RPC/decoding failure → fall through to the coordinator DB sum.
   }
   return fetchUserAllocation(address);
+}
+
+/**
+ * Read the presale allocation again — every wallet's, from the chain — after a buy has landed. THE one way to
+ * do it (final review I1/M5): a read still in flight would swallow a bare invalidation (TanStack joins it and
+ * its success clears isInvalidated, so the pre-buy figure is kept as fresh) — cancel it first, then read again.
+ * Never throws.
+ */
+export function refreshPresaleAllocation(queryClient: QueryClient): void {
+  queryClient
+    .cancelQueries({queryKey: ['presaleAllocation']})
+    .then(() => queryClient.invalidateQueries({queryKey: ['presaleAllocation']}))
+    .catch(() => undefined);
 }
 
 /**
@@ -80,12 +93,7 @@ export function usePresaleSync(): {isPaused: boolean} {
     }
     void settleOpenBuys(address).then(settled => {
       if (settled.landed.length > 0) {
-        // a first read still in flight would swallow the invalidation (TanStack joins it and the success
-        // clears isInvalidated): cancel it, then read again
-        queryClient
-          .cancelQueries({queryKey: ['presaleAllocation']})
-          .then(() => queryClient.invalidateQueries({queryKey: ['presaleAllocation']}))
-          .catch(() => undefined);
+        refreshPresaleAllocation(queryClient);
       }
     });
   }, [presale, address, queryClient]);

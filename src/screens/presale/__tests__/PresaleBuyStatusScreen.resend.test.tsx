@@ -6,7 +6,7 @@
 import React from 'react';
 import {render, waitFor, fireEvent, act} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
-import {QueryClient, QueryClientProvider} from '@tanstack/react-query';
+import {QueryClient, QueryClientProvider, useQuery} from '@tanstack/react-query';
 
 jest.mock('../../../modules/solana/withTimeout', () => {
   const actual = jest.requireActual('../../../modules/solana/withTimeout') as typeof import('../../../modules/solana/withTimeout');
@@ -988,4 +988,77 @@ describe('fix round 1 — the gate marker outlives the screen (W1), a synchronou
     expect(alertSpy).not.toHaveBeenCalled();
     b.unmount();
   });
+});
+
+describe('final review M5 / M7', () => {
+  /**
+   * A dashboard mounted under the status screen whose FIRST allocation read is still in flight when the buy
+   * lands (Done on "slow" pushed a new dashboard). A bare invalidation joins that read and keeps its pre-buy
+   * answer as fresh; the refresh must discard it and read again.
+   */
+  const withAllocation = () => {
+    let answerFirst: (v: string) => void = () => undefined;
+    const alloc = jest
+      .fn<Promise<string>, []>()
+      .mockImplementationOnce(() => new Promise<string>(res => (answerFirst = res)))
+      .mockImplementation(async () => 'AFTER');
+    const qc = new QueryClient({defaultOptions: {queries: {retry: false}}});
+    function Allocation() {
+      useQuery({queryKey: ['presaleAllocation', BUYER], queryFn: alloc, staleTime: 60_000});
+      return null;
+    }
+    const h: Handlers = {onDashboard: jest.fn(), onClose: jest.fn()};
+    const r = render(
+      <QueryClientProvider client={qc}>
+        <Allocation />
+        <SafeAreaProvider initialMetrics={{insets: {top: 0, bottom: 0, left: 0, right: 0}, frame: {x: 0, y: 0, width: 0, height: 0}}}>
+          <PresaleBuyStatusScreen paymentToken="SOL" amountBaseUnits="1000000000" onDashboard={h.onDashboard} onClose={h.onClose} isFocused />
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+    return {r, alloc, qc, answerFirst: (v: string) => answerFirst(v)};
+  };
+
+  it('M5a: this buy confirms while the first allocation read is in flight → that read is discarded and the allocation is read again', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(confirmed(5));
+    mockHeight.mockResolvedValue(0);
+    const {r, alloc, qc, answerFirst} = withAllocation();
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    await act(async () => answerFirst('BEFORE')); // the pre-buy answer arrives late
+    await waitFor(() => expect(alloc).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(qc.getQueryData(['presaleAllocation', BUYER])).toBe('AFTER'));
+    r.unmount();
+  });
+
+  it('M5b: an earlier buy is found arrived while the first allocation read is in flight → that read is discarded and the allocation is read again', async () => {
+    addOpenBuy(openBuy('OLD', 1000));
+    mockStatus.mockResolvedValue(confirmed(3));
+    mockHeight.mockResolvedValue(0);
+    const {r, alloc, qc, answerFirst} = withAllocation();
+    await waitFor(() => expect(r.getByText('An earlier purchase has arrived')).toBeTruthy());
+    expect(mockSubmitSol).not.toHaveBeenCalled();
+    await act(async () => answerFirst('BEFORE'));
+    await waitFor(() => expect(alloc).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(qc.getQueryData(['presaleAllocation', BUYER])).toBe('AFTER'));
+    r.unmount();
+  });
+
+  it('M7: Done on "Taking longer than usual", then the buy lands with an error → "Purchase failed" with NO Retry (a left screen never signs); the entry is gone', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    expect(r.onDashboard).toHaveBeenCalledTimes(1);
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy(), {timeout: 15_000}); // a left screen polls every 5 s
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    r.unmount();
+  }, 30_000);
 });

@@ -291,6 +291,60 @@ it('2s (review M6): a payload written under another version still reaches the me
   expect(usePresaleOpenBuyStore.getState().recorded).toEqual(['X']);
 });
 
+describe('final review M1 — a settle in flight across a wipe writes nothing back', () => {
+  /** the wipe as WipeWalletScreen does it, for this module: the registry reset, then every store cleared on disk */
+  const wipe = () => {
+    resetOpenBuys();
+    mockDisk.clear();
+  };
+
+  it('2t: the wipe lands while the look-up is pending; the look-up then says confirmed → no POST, nothing recorded, nothing on disk; the buy is returned as open', async () => {
+    useReferralCaptureStore.getState().setCapturedReferrer(REF);
+    addOpenBuy(buy('WIPED', 100, REF));
+    mockHeight.mockResolvedValue(0);
+    let answer: (v: unknown) => void = () => undefined;
+    mockStatus.mockImplementation(() => new Promise(res => (answer = res)));
+    const settling = settleOpenBuys(ME);
+    await new Promise(res => setTimeout(res, 10)); // the height is read; the look-up is pending
+    expect(mockStatus).toHaveBeenCalledTimes(1);
+    wipe();
+    answer(confirmed(9));
+    const settled = await settling;
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(usePresaleOpenBuyStore.getState()).toMatchObject({buys: [], recorded: []});
+    expect([...mockDisk.keys()]).toEqual([]); // neither the registry nor the referral capture was written back
+    expect(settled.landed).toEqual([]);
+    expect(sigs(settled.open)).toEqual(['WIPED']);
+  });
+
+  it('2u: the wipe lands while the height is pending → the chain is not asked about the wiped wallet\'s buys, nothing is written', async () => {
+    addOpenBuy(buy('WIPED', 100));
+    let answerHeight: (h: number) => void = () => undefined;
+    mockHeight.mockImplementation(() => new Promise<number>(res => (answerHeight = res)));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    const settling = settleOpenBuys(ME);
+    await new Promise(res => setTimeout(res, 10));
+    wipe();
+    answerHeight(10_000); // past the margin: without the epoch the buy would be dropped (a write)
+    const settled = await settling;
+    expect(mockStatus).not.toHaveBeenCalled();
+    expect([...mockDisk.keys()]).toEqual([]);
+    expect(settled.landed).toEqual([]);
+    expect(sigs(settled.open)).toEqual(['WIPED']);
+  });
+
+  it('2v (control): a wipe BEFORE a settle starts does not disturb a later settle of a new buy', async () => {
+    resetOpenBuys();
+    addOpenBuy(buy('NEW', 100));
+    mockHeight.mockResolvedValue(0);
+    mockStatus.mockResolvedValue(confirmed(4));
+    const settled = await settleOpenBuys(ME);
+    expect(sigs(settled.landed)).toEqual(['NEW']);
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(usePresaleOpenBuyStore.getState().recorded).toEqual(['NEW']);
+  });
+});
+
 describe('the unregistered-sign marker (Task 4 fix round 1, W1)', () => {
   beforeEach(() => resetUnregisteredSignsForTests());
 

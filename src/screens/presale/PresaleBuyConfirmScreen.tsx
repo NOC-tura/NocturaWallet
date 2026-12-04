@@ -10,11 +10,13 @@ import {SafeAreaView} from 'react-native-safe-area-context';
 import {ArrowLeft, Check, AlertTriangle, ShieldCheck} from 'lucide-react-native';
 import {PublicKey} from '@solana/web3.js';
 import {useNavigation} from '@react-navigation/native';
+import {useQueryClient} from '@tanstack/react-query';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {Text, Button, Card} from '../../components/ui';
 import {useWalletStore} from '../../store/zustand/walletStore';
 import {usePresaleStore} from '../../store/zustand/presaleStore';
 import {useResolvedPrices} from '../../hooks/useResolvedPrices';
+import {refreshPresaleAllocation} from '../../hooks/usePresaleSync';
 import {awaitUserAuth} from '../../modules/session/pendingAuth';
 import {
   estimateNocForSol,
@@ -132,6 +134,7 @@ export function PresaleBuyConfirmScreen({
   const publicKey = useWalletStore(s => s.publicKey);
   const rootNav =
     useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  const queryClient = useQueryClient();
 
   // Presale stage / price (display + estimate).
   const currentStage = usePresaleStore(s => s.currentStage);
@@ -165,6 +168,14 @@ export function PresaleBuyConfirmScreen({
 
   // Debounce ref — cardinal rule #6: 500ms minimum on flow-advancing CTAs.
   const lastTapRef = useRef(0);
+  /** cleared at unmount: the gate awaits the chain, and the screen can be left meanwhile (final review M6) */
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // ── Simulate-on-mount effect (mirrors TxSimulateScreen) ───────────────────
   useEffect(() => {
@@ -253,6 +264,10 @@ export function PresaleBuyConfirmScreen({
     const settled = publicKey
       ? await settleOpenBuys(publicKey)
       : {landed: [], open: []};
+    if (settled.landed.length > 0) {
+      // final review I1: the notice below sends the user to the allocation — it must not be the pre-buy figure
+      refreshPresaleAllocation(queryClient);
+    }
     // a buy registered during the await is in neither the settle result nor the marker: re-read the registry
     const registered = publicKey != null ? listOpenBuys(publicKey) : [];
     if (
@@ -276,6 +291,12 @@ export function PresaleBuyConfirmScreen({
       return;
     }
     setEarlier(null);
+    // final review M6: the user left (Back) or switched tab while the chain was asked — no unlock modal over
+    // another screen for a purchase they backed out of. A later tap on this screen starts the gate again.
+    if (!mounted.current || !rootNav.isFocused()) {
+      setAuthorizing(false);
+      return;
+    }
 
     // Navigate to UnlockSend BEFORE awaiting — modal must appear while we wait.
     const authPromise = awaitUserAuth();

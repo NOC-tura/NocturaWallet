@@ -260,7 +260,7 @@ export async function buildStablecoinPurchaseTx(
 
 /**
  * Sign ONE buy with the transparent keypair and broadcast it. The 64-byte secret key is zero-filled in
- * finally. Order: keychain → bounded reads (referrer, priority fee, blockhash, treasury) → sign → onSigned →
+ * finally. Order: keychain → bounded reads (referrer, priority fee, treasury, blockhash — the blockhash last) → sign → onSigned →
  * up to three bounded tries of the SAME bytes (the network dedups by signature, so a repeat cannot buy
  * twice). skipPreflight is FALSE (Helius's skipPreflight=true path is ~60 s slow for program transactions).
  *

@@ -4,8 +4,10 @@
  * A buy enters when it is SIGNED (before its first broadcast) and leaves only when the chain has answered:
  *  - it landed → recorded with the coordinator, the captured referrer cleared;
  *  - its blockhash expired more than EXPIRY_MARGIN_BLOCKS ago AND a history look-up made after that height
- *    read did not find it (a buy that landed and FAILED counts as not found: nothing moved) → it can no
- *    longer land. A landed-and-failed buy therefore stays open until expiry plus margin — the cautious choice.
+ *    read did not find it → it can no longer land;
+ *  - it landed and FAILED (nothing moved). The watching status screen sees the confirmed error and drops it at
+ *    once (PresaleBuyStatusScreen). A settle cannot tell it from not-found (the look-up reports only a landed
+ *    success), so there it stays open until expiry plus margin — the cautious choice.
  * While a wallet has an entry nothing new may be signed for it: not by the status screen, not by a new buy
  * flow, not after an app restart. Entries belong to a buyer (record.buyerAddress): another wallet's entries
  * never gate this one.
@@ -96,13 +98,25 @@ export interface SettledBuys {
   open: OpenPresaleBuy[];
 }
 
-/** Ask the chain about every open buy of `buyer`. Bounded; never throws; no RPC call when none is open. */
+/**
+ * Bumped by every wipe (resetOpenBuys). A settle reads it before its first await and again after every await:
+ * a settle that began before a wipe writes nothing after it (final review M1).
+ */
+let wipeEpoch = 0;
+
+/**
+ * Ask the chain about every open buy of `buyer`. Bounded; never throws; no RPC call when none is open.
+ * A wipe during its awaits ends it without a write — no record, no `recorded`, no drop, no POST — and it
+ * returns all its buys as open: the caller, stale now, is refused (the safe direction).
+ */
 export async function settleOpenBuys(buyer: string): Promise<SettledBuys> {
+  const epoch = wipeEpoch;
   const buys = listOpenBuys(buyer);
   const settled: SettledBuys = {landed: [], open: []};
   if (buys.length === 0) {
     return settled;
   }
+  const wiped = (): SettledBuys | null => (epoch !== wipeEpoch ? {landed: [], open: buys} : null);
   const connection = getConnection();
   // the height FIRST: a buy that is past its expiry at this read cannot land after it, so the look-up below is final
   let height: number | null = null;
@@ -112,11 +126,19 @@ export async function settleOpenBuys(buyer: string): Promise<SettledBuys> {
     height = null;
   }
   for (const buy of buys) {
+    const afterWipe = wiped();
+    if (afterWipe) {
+      return afterWipe;
+    }
     let found: LandedLookup;
     try {
       found = await withTimeout(findLandedSignature(connection, [buy.signature]), SETTLE_LOOKUP_TIMEOUT_MS, 'presale look-up');
     } catch {
       found = {kind: 'unknown'};
+    }
+    const wipedDuringLookUp = wiped();
+    if (wipedDuringLookUp) {
+      return wipedDuringLookUp;
     }
     if (found.kind === 'landed') {
       // the entry's own record as fallback: a concurrent settle may have dropped it as dead during our await
@@ -131,8 +153,13 @@ export async function settleOpenBuys(buyer: string): Promise<SettledBuys> {
   return settled;
 }
 
-/** Wallet wipe: forget everything, in memory and on disk. */
+/**
+ * Wallet wipe: forget everything, in memory and on disk. A settle still in flight writes nothing after this
+ * (the wipe epoch). Deliberately NOT covered: a signer whose onSigned fires after the wipe still registers its
+ * buy (addOpenBuy) — that buy may land and must gate — and it needs the seed to have been read before the wipe.
+ */
 export function resetOpenBuys(): void {
+  wipeEpoch++;
   usePresaleOpenBuyStore.setState({buys: [], recorded: []});
 }
 

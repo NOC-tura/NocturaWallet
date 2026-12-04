@@ -20,6 +20,7 @@ import {ERROR_CODES} from '../../constants/errors';
 import {useWalletStore} from '../../store/zustand/walletStore';
 import {usePresaleStore} from '../../store/zustand/presaleStore';
 import {useResolvedPrices} from '../../hooks/useResolvedPrices';
+import {refreshPresaleAllocation} from '../../hooks/usePresaleSync';
 import {PRESALE_STAGE_PRICES} from '../../constants/presale';
 import {maybeSentOf, type LandedLookup} from '../../modules/solana/landedSignature';
 import {withTimeout} from '../../modules/solana/withTimeout';
@@ -293,7 +294,7 @@ export function PresaleBuyStatusScreen({
       // fallback for an entry that was dropped as expired by a node that was behind.
       recordLandedBuy(sig, records.current.get(sig));
       records.current.delete(sig);
-      queryClient.invalidateQueries({queryKey: ['presaleAllocation']});
+      refreshPresaleAllocation(queryClient);
       setSignature(sig);
       setSlot(landedSlot);
       setStage('success');
@@ -365,7 +366,7 @@ export function PresaleBuyStatusScreen({
         return;
       }
       if (earlier.landed.length > 0) {
-        queryClient.invalidateQueries({queryKey: ['presaleAllocation']});
+        refreshPresaleAllocation(queryClient);
         setEarlierSignature(earlier.landed[0].signature);
         fail(BUY_EARLIER_ARRIVED, {title: BUY_EARLIER_ARRIVED_TITLE, retry: false});
         return;
@@ -527,7 +528,8 @@ export function PresaleBuyStatusScreen({
             // err FIRST so an on-chain failure is never reported as success.
             if (r?.value?.err) {
               dropOpenBuys([sig]); // it landed and failed: it moved nothing and cannot land again
-              fail(mapErr(r.value.err));
+              // a left screen never signs again (final review M7): no Retry that could only refuse
+              fail(mapErr(r.value.err), {retry: !signingStopped.current});
               return;
             }
             succeed(sig, r?.value?.slot ?? null);
