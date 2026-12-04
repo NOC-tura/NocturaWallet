@@ -477,6 +477,7 @@ function PresaleBuyStatusNav() {
       paymentToken={paymentToken}
       amountBaseUnits={amountBaseUnits}
       onDashboard={() => navigation.navigate('Dashboard')}
+      onClose={() => navigation.popTo('Dashboard')}
       // TransactionDetail is not in DashboardStackParamList; the screen falls
       // back to Linking.openURL(explorerUrl) when onViewDetails is undefined.
       onViewDetails={undefined}

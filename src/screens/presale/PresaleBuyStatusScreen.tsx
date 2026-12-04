@@ -17,11 +17,50 @@ import {formatAddress} from '../../utils/formatAddress';
 import {ERROR_CODES} from '../../constants/errors';
 import {useWalletStore} from '../../store/zustand/walletStore';
 import {usePresaleStore} from '../../store/zustand/presaleStore';
-import {useReferralCaptureStore} from '../../store/zustand/referralCaptureStore';
 import {useResolvedPrices} from '../../hooks/useResolvedPrices';
 import {PRESALE_STAGE_PRICES} from '../../constants/presale';
-import {CancelledError, LandedLookupUnavailableError} from '../../modules/solana/landedSignature';
-import {TX_LOOKUP_UNAVAILABLE} from '../../copy/sendFee';
+import {maybeSentOf, type LandedLookup} from '../../modules/solana/landedSignature';
+import {withTimeout} from '../../modules/solana/withTimeout';
+import {
+  addOpenBuy,
+  dropOpenBuys,
+  recordLandedBuy,
+  settleOpenBuys,
+  setPresaleBuyInFlight,
+  EXPIRY_MARGIN_BLOCKS,
+  listOpenBuys,
+} from '../../modules/presale/openBuys';
+import type {PresalePurchaseRecord} from '../../../core/presale/record';
+import {
+  TX_LOOKUP_UNAVAILABLE,
+  TX_LOOKUP_UNAVAILABLE_TITLE,
+  TX_MAYBE_SENT,
+  TX_MAYBE_SENT_CTA,
+  TX_MAYBE_SENT_CAPTION,
+  TX_PREPARING_SUB,
+  TX_PREPARING_CTA,
+  TX_UNREACHABLE,
+} from '../../copy/sendFee';
+import {
+  BUY_PREPARING,
+  BUY_SENDING,
+  BUY_SENDING_SUB,
+  BUY_SENDING_CTA,
+  BUY_RESENDING,
+  BUY_RESENDING_SUB,
+  BUY_STUCK_SUB,
+  BUY_MAYBE_SENT_SUB,
+  BUY_MAYBE_SENT_EXPIRED,
+  BUY_EXPIRED,
+  BUY_UNREACHABLE_SUB,
+  BUY_LEFT_NOT_REBOUGHT,
+  BUY_EARLIER_OPEN_TITLE,
+  BUY_EARLIER_OPEN,
+  BUY_EARLIER_ARRIVED_TITLE,
+  BUY_EARLIER_ARRIVED,
+  BUY_SOLSCAN_LINK,
+  BUY_EARLIER_SOLSCAN_LINK,
+} from '../../copy/presaleBuy';
 import {
   estimateNocForSol,
   estimateNocForUsd,
@@ -32,7 +71,14 @@ import {
 
 // ── In-file constants ─────────────────────────────────────────────────────────
 const SOL_DECIMALS = 9;
-const MAX_ATTEMPTS = 3;
+/** no usable answer from the network for this long → the screen offers Done (never Retry) */
+export const UNREACHABLE_DONE_MS = 120_000;
+const POLL_MS = 500;
+/** a screen the user left keeps watching, slowly */
+const LEFT_POLL_MS = 5_000;
+/** React Native's fetch has no timeout — every read here is bounded; a timeout is "no answer" */
+const RPC_READ_TIMEOUT_MS = 8_000;
+const LOOKUP_TIMEOUT_MS = 15_000;
 
 // ── Lazy imports — wrapped in try/catch so Jest/stub envs don't crash ─────────
 let submitPresaleBuySol: typeof SubmitPresaleBuySol | null = null;
@@ -46,9 +92,6 @@ let getConnection:
 let findLandedSignature:
   | typeof import('../../modules/solana/landedSignature').findLandedSignature
   | null = null;
-let recordPresalePurchase:
-  | typeof import('../../modules/presale/presaleModule').recordPresalePurchase
-  | null = null;
 
 try {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -61,19 +104,40 @@ try {
   getConnection = require('../../modules/solana/connection').getConnection;
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   findLandedSignature = require('../../modules/solana/landedSignature').findLandedSignature;
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  recordPresalePurchase = require('../../modules/presale/presaleModule').recordPresalePurchase;
 } catch {
   // Modules unavailable in test/stub environment — no-op
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-type Stage = 'submitting' | 'broadcasting' | 'success' | 'failed' | 'stuck';
+type Stage = 'submitting' | 'sending' | 'broadcasting' | 'checking' | 'success' | 'failed' | 'stuck' | 'unreachable';
+
+/** while these run, leaving would drop the watch — Back and the Home tab are refused */
+const IN_FLIGHT: readonly Stage[] = ['submitting', 'sending', 'broadcasting', 'checking'];
+
+/** the one transaction an authorisation produced */
+interface SignedBuy {
+  signature: string;
+  lastValidBlockHeight: number;
+  /** the signed bytes, when the signer reported them — re-sent while the blockhash is valid */
+  rawTransaction: Uint8Array | null;
+}
+/** 'sending': signed, the signer is still broadcasting · 'accepted' · 'maybe': the broadcast failed after signing */
+type Broadcast = 'sending' | 'accepted' | 'maybe';
+
+/** the referrer a maybe-sent error carries (PresaleBuyMaybeSentError), read by shape: the module is mocked in tests */
+function referrerOf(e: unknown): string | null {
+  if (typeof e !== 'object' || e === null) return null;
+  const r = (e as {effectiveReferrerAddress?: unknown}).effectiveReferrerAddress;
+  return typeof r === 'string' && r.length > 0 ? r : null;
+}
 
 export interface PresaleBuyStatusScreenProps {
   paymentToken: 'SOL' | StablecoinToken;
   amountBaseUnits: string;
+  /** leave while a buy may still land: the navigator keeps this screen mounted (it watches and records) */
   onDashboard: () => void;
+  /** leave after a final result: the navigator removes Presale → Confirm → Status */
+  onClose: () => void;
   onViewDetails?: (signature: string) => void;
 }
 
@@ -123,6 +187,7 @@ export function PresaleBuyStatusScreen({
   paymentToken,
   amountBaseUnits,
   onDashboard,
+  onClose,
   onViewDetails,
 }: PresaleBuyStatusScreenProps) {
   const [stage, setStage] = useState<Stage>('submitting');
@@ -130,6 +195,19 @@ export function PresaleBuyStatusScreen({
   const [slot, setSlot] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
+  /** the failed state offers no Retry (the screen was left, or an earlier purchase arrived) */
+  const [notRetryable, setNotRetryable] = useState(false);
+  /** the user left with Done / Back while the buy may still land (the screen stays mounted underneath) */
+  const [left, setLeft] = useState(false);
+  /** the failed state's title when it is not "Purchase failed" */
+  const [failedTitle, setFailedTitle] = useState<string | null>(null);
+  /**
+   * The signature of an EARLIER purchase that stopped this run (it may still land, or it has just arrived).
+   * Never put in `signature`: nothing was signed for THIS order, so the receipt must show no Tx hash for it.
+   */
+  const [earlierSignature, setEarlierSignature] = useState<string | null>(null);
+  /** some attempt of this screen was signed — a later "submitting" is a Retry */
+  const [issuedAny, setIssuedAny] = useState(false);
 
   const publicKey = useWalletStore(s => s.publicKey);
   const queryClient = useQueryClient();
@@ -160,48 +238,49 @@ export function PresaleBuyStatusScreen({
   const signatureRef = useRef<string | null>(null);
   signatureRef.current = signature;
 
-  /** Every signature broadcast by this screen — checked before any re-broadcast. */
-  const issuedSignatures = useRef<string[]>([]);
-  /** True while a submit is in flight — blocks a second Retry from racing it. */
+  /** every signature this screen signed, across Retries — asked about before anything is signed again */
+  const issued = useRef<string[]>([]);
+  /** what the coordinator gets for each of them — handed to the registry as the fallback when it had dropped the entry as dead */
+  const records = useRef(new Map<string, PresalePurchaseRecord>());
+  /** True while the signer runs — blocks a second Retry from racing it. */
   const submitInFlight = useRef(false);
-  const recordedRef = useRef(false);
-  // The referrer credited by the submitted tx (null when none) — captured from
-  // the submit result so onSuccess can record it + clear the capture store.
-  const effectiveReferrerRef = useRef<string | null>(null);
+  /**
+   * Set by Done / Back in ANY state. Where a buy may still land the screen stays mounted and keeps watching
+   * and recording, but from then on it never asks the keychain again.
+   */
+  const signingStopped = useRef(false);
+  /** this screen's key in the "a buy is in flight" flag the navigator's Home tab reads */
+  const watchOwner = useRef({}).current;
 
   useEffect(() => {
     let cancelled = false;
 
-    // On success: best-effort archive + refresh the allocation. Never throws.
-    const onSuccess = (sig: string) => {
-      if (recordedRef.current) {
-        return;
-      }
-      recordedRef.current = true;
-      const effectiveReferrer = effectiveReferrerRef.current;
-      if (recordPresalePurchase && publicKey) {
-        void recordPresalePurchase({
-          txHash: sig,
-          buyerAddress: publicKey,
-          paymentToken,
-          paymentAmount,
-          nocAmount: nocEstimate,
-          usdValue,
-          stage: displayStage,
-          referrerAddress: effectiveReferrer ?? undefined,
-        });
-      }
-      // A referred purchase consumes the captured referrer (the on-chain bonus
-      // is one-time) — clear it so a later buy doesn't try to re-register.
-      if (effectiveReferrer) {
-        useReferralCaptureStore.getState().clearCapturedReferrer();
-      }
+    /** The ONE way to success — the poll and every adoption. Recorded once per signature (the registry). */
+    const succeed = (sig: string, landedSlot: number | null) => {
+      // The registry decides (re-review R1): it sends the record unless this device already sent this signature
+      // — e.g. the confirm screen's or the dashboard's settle got there first. The kept record is only the
+      // fallback for an entry that was dropped as expired by a node that was behind.
+      recordLandedBuy(sig, records.current.get(sig));
+      records.current.delete(sig);
       queryClient.invalidateQueries({queryKey: ['presaleAllocation']});
+      setSignature(sig);
+      setSlot(landedSlot);
+      setStage('success');
+    };
+
+    const fail = (message: string, o: {title?: string; retry?: boolean} = {}) => {
+      setFailedTitle(o.title ?? null);
+      setNotRetryable(o.retry === false);
+      setErrorMessage(message);
+      setStage('failed');
     };
 
     const run = async () => {
       setStage('submitting');
       setErrorMessage(null);
+      setNotRetryable(false);
+      setFailedTitle(null);
+      setEarlierSignature(null);
 
       // Guard: in stub/test env all required modules may be null — exit gracefully
       if (
@@ -215,153 +294,220 @@ export function PresaleBuyStatusScreen({
       }
 
       const scheme = loadTransparentScheme();
-
-      // Adopt an earlier attempt that already landed rather than buying twice.
-      // A presale buy moves real mainnet funds, and a send can surface as
-      // "failed" while the tx is still in flight.
-      const attemptSubmit = async () => {
-        const landed = await findLandedSignature!(
-          getConnection!(),
-          issuedSignatures.current,
-        );
-        if (landed.kind === 'landed') return {kind: 'alreadyLanded' as const, landed};
-        // fix round 2 R1: an earlier buy that could not be asked about may still land — buy nothing
-        if (landed.kind === 'unknown') throw new LandedLookupUnavailableError(TX_LOOKUP_UNAVAILABLE);
-
-        if (cancelled) throw new CancelledError();
-        submitInFlight.current = true;
+      const lookUp = async (): Promise<LandedLookup> => {
         try {
-          const sent = isSol
-            ? await submitPresaleBuySol!(units, scheme)
-            : await submitPresaleBuyStablecoin!(paymentToken, units, scheme);
-          issuedSignatures.current.push(sent.signature);
-          return {kind: 'broadcast' as const, sent};
-        } finally {
-          submitInFlight.current = false;
+          return await withTimeout(findLandedSignature!(getConnection!(), issued.current), LOOKUP_TIMEOUT_MS, 'presale look-up');
+        } catch {
+          return {kind: 'unknown'};
         }
       };
 
-      let attempt = 1;
-      let result: {
-        signature: string;
-        lastValidBlockHeight: number;
-        effectiveReferrerAddress: string | null;
-      };
-
-      try {
-        const outcome = await attemptSubmit();
-        if (outcome.kind === 'alreadyLanded') {
-          if (!cancelled) {
-            setSignature(outcome.landed.signature);
-            setStage('success');
-          }
+      // ── Before anything is signed ──────────────────────────────────────────
+      if (!publicKey) {
+        fail('Wallet not loaded');
+        return;
+      }
+      // 1. This screen's own earlier attempts (a Retry). A buy can be reported expired while it is on chain.
+      if (issued.current.length > 0) {
+        const own = await lookUp();
+        if (cancelled) return;
+        if (own.kind === 'landed') {
+          succeed(own.signature, own.slot);
           return;
         }
-        result = outcome.sent;
-      } catch (e) {
-        if (cancelled || e instanceof CancelledError) return;
-        setErrorMessage(e instanceof Error ? e.message : 'Transaction failed');
-        setStage('failed');
+        if (own.kind === 'unknown') {
+          fail(TX_LOOKUP_UNAVAILABLE, {title: TX_LOOKUP_UNAVAILABLE_TITLE});
+          return;
+        }
+        // 'none' drops nothing here (re-review R7): whether an entry is dead is the registry's rule, below
+      }
+      // 2. Every open buy of this wallet — this screen's, another status screen's, an earlier run of the app.
+      const earlier = await settleOpenBuys(publicKey);
+      if (cancelled) return;
+      const mine = earlier.landed.find(b => issued.current.includes(b.signature));
+      if (mine) {
+        succeed(mine.signature, mine.slot);
+        return;
+      }
+      if (earlier.landed.length > 0) {
+        queryClient.invalidateQueries({queryKey: ['presaleAllocation']});
+        setEarlierSignature(earlier.landed[0].signature);
+        fail(BUY_EARLIER_ARRIVED, {title: BUY_EARLIER_ARRIVED_TITLE, retry: false});
+        return;
+      }
+      // settled.open is a snapshot from before its awaits: a buy signed meanwhile (another screen) is only in
+      // the registry — read it again now, with nothing awaited between here and the signer
+      const stillOpen = [
+        ...earlier.open,
+        ...listOpenBuys(publicKey).filter(b => !earlier.open.some(o => o.signature === b.signature)),
+      ];
+      if (stillOpen.length > 0) {
+        setEarlierSignature(stillOpen[0].signature);
+        fail(BUY_EARLIER_OPEN, {title: BUY_EARLIER_OPEN_TITLE});
+        return;
+      }
+      // 3. The user left this screen with Done: it never signs again.
+      if (signingStopped.current) {
+        fail(BUY_LEFT_NOT_REBOUGHT, {retry: false});
         return;
       }
 
-      if (cancelled) return;
-      effectiveReferrerRef.current = result.effectiveReferrerAddress;
-      setSignature(result.signature);
-      setStage('broadcasting');
+      // ── Sign ONE transaction ───────────────────────────────────────────────
+      // No await between the `cancelled` checks above and the signer call below.
+      // an object field, not a `let`: it is assigned only inside callbacks, and TypeScript would keep a `let`
+      // narrowed to 'sending' in this function's body (TS2367 on every later comparison)
+      const broadcast: {state: Broadcast} = {state: 'sending'};
+      const sign = () =>
+        new Promise<SignedBuy>((resolve, reject) => {
+          let registered = false;
+          const register = (s: {signature: string; lastValidBlockHeight: number; effectiveReferrerAddress: string | null; rawTransaction?: Uint8Array}) => {
+            if (registered) return;
+            const record: PresalePurchaseRecord = {
+              txHash: s.signature,
+              buyerAddress: publicKey, // non-null: checked before signing; it also keys the registry entry
+              paymentToken,
+              paymentAmount,
+              nocAmount: nocEstimate,
+              usdValue,
+              stage: displayStage,
+              referrerAddress: s.effectiveReferrerAddress ?? undefined,
+            };
+            // the registry first: if it cannot be written, the signer is stopped before its first broadcast
+            addOpenBuy({signature: s.signature, lastValidBlockHeight: s.lastValidBlockHeight, record});
+            records.current.set(s.signature, record);
+            issued.current.push(s.signature);
+            registered = true;
+            setIssuedAny(true);
+            resolve({signature: s.signature, lastValidBlockHeight: s.lastValidBlockHeight, rawTransaction: s.rawTransaction ?? null});
+          };
+          submitInFlight.current = true;
+          const opts = {onSigned: register};
+          const signing = isSol
+            ? submitPresaleBuySol!(units, scheme, opts)
+            : submitPresaleBuyStablecoin!(paymentToken, units, scheme, opts);
+          signing
+            .then(
+              accepted => {
+                register(accepted); // a signer that did not call onSigned
+                broadcast.state = 'accepted';
+              },
+              (e: unknown) => {
+                const maybe = maybeSentOf(e);
+                if (maybe !== null) {
+                  register({...maybe, effectiveReferrerAddress: referrerOf(e)});
+                  broadcast.state = 'maybe';
+                } else if (registered) {
+                  // cannot happen with the real signer (after onSigned every error is maybe-sent) — be safe
+                  broadcast.state = 'maybe';
+                } else {
+                  reject(e); // before signing: nothing can have reached the network
+                }
+              },
+            )
+            .finally(() => {
+              submitInFlight.current = false;
+            });
+        });
 
-      let sig = result.signature;
-      let lastValidBlockHeight = result.lastValidBlockHeight;
-      let attemptStartMs = Date.now();
+      let signed: SignedBuy;
+      try {
+        signed = await sign();
+      } catch (e) {
+        if (cancelled) return;
+        fail(e instanceof Error ? e.message : 'Transaction failed');
+        return;
+      }
+      if (cancelled) return;
+
+      // ── Watch it — from the moment it is signed, whatever the signer is still doing ──────────────
+      const sig = signed.signature;
+      const lastValidBlockHeight = signed.lastValidBlockHeight;
+      setSignature(sig);
+      const startMs = Date.now();
       let stuckSet = false;
       let i = 0;
+      let lastAnswerMs = Date.now();
+      let unreachableSet = false;
+      const watching = (): Stage =>
+        broadcast.state === 'maybe' ? 'checking' : stuckSet ? 'stuck' : broadcast.state === 'sending' ? 'sending' : 'broadcasting';
+      setStage(watching());
 
       while (!cancelled) {
-        await new Promise(r => setTimeout(r, 500));
+        const leftNow = signingStopped.current;
+        await new Promise(r => setTimeout(r, leftNow ? LEFT_POLL_MS : POLL_MS));
         if (cancelled) return;
         i++;
 
         try {
-          const r = await getConnection!().getSignatureStatus(sig);
+          const r = await withTimeout(getConnection!().getSignatureStatus(sig), RPC_READ_TIMEOUT_MS, 'signature status');
           if (cancelled) return;
-          // A landed-but-failed tx has BOTH confirmationStatus AND err — check
-          // err FIRST so an on-chain failure is never reported as success.
-          if (r?.value?.err) {
-            setErrorMessage(mapErr(r.value.err));
-            setStage('failed');
-            return;
-          }
+          // Final only at confirmed / finalized (re-review R6): a result seen at `processed` can sit on a
+          // fork that is abandoned — neither a success nor a failure yet.
           const st = r?.value?.confirmationStatus;
           if (st === 'confirmed' || st === 'finalized') {
-            setSlot(r?.value?.slot ?? null);
-            setStage('success');
-            onSuccess(sig);
+            // A landed-but-failed tx has BOTH confirmationStatus AND err — check
+            // err FIRST so an on-chain failure is never reported as success.
+            if (r?.value?.err) {
+              dropOpenBuys([sig]); // it landed and failed: it moved nothing and cannot land again
+              fail(mapErr(r.value.err));
+              return;
+            }
+            succeed(sig, r?.value?.slot ?? null);
             return;
           }
         } catch {
-          // status hiccup — continue
+          // no answer (an error or a timeout) — continue
         }
 
-        // Expiry check every ~10 iterations (~5 s)
-        if (i % 10 === 0) {
+        // every ~5 s: is it still valid?
+        if (leftNow || i % 10 === 0) {
           try {
-            const h = await getConnection!().getBlockHeight();
-            if (!cancelled && h > lastValidBlockHeight) {
-              if (attempt < MAX_ATTEMPTS) {
-                attempt++;
-                let resubmitResult: {
-                  signature: string;
-                  lastValidBlockHeight: number;
-                  effectiveReferrerAddress: string | null;
-                };
-                try {
-                  const outcome = await attemptSubmit();
-                  if (outcome.kind === 'alreadyLanded') {
-                    if (!cancelled) {
-                      setSignature(outcome.landed.signature);
-                      setStage('success');
-                    }
-                    return;
-                  }
-                  resubmitResult = outcome.sent;
-                } catch (e) {
-                  if (cancelled || e instanceof CancelledError) return;
-                  // R1: could not ask whether the expired attempt landed — sign nothing, keep watching and ask
-                  // again at the next expiry check (the 90 s "stuck" state offers Done meanwhile)
-                  if (e instanceof LandedLookupUnavailableError) {
-                    attempt--;
-                    continue;
-                  }
-                  setErrorMessage(e instanceof Error ? e.message : 'Transaction failed');
-                  setStage('failed');
-                  return;
-                }
-                if (cancelled) return;
-                sig = resubmitResult.signature;
-                lastValidBlockHeight = resubmitResult.lastValidBlockHeight;
-                setSignature(sig);
-                setStage('broadcasting');
-                attemptStartMs = Date.now();
-                stuckSet = false;
-                i = 0;
-                continue;
-              } else {
-                setErrorMessage(
-                  "Transaction expired — the network didn't include it in time. Tap Retry.",
-                );
-                setStage('failed');
+            const h = await withTimeout(getConnection!().getBlockHeight(), RPC_READ_TIMEOUT_MS, 'block height');
+            if (cancelled) return;
+            if (h <= lastValidBlockHeight + EXPIRY_MARGIN_BLOCKS) {
+              lastAnswerMs = Date.now();
+              unreachableSet = false;
+              // D12: the SAME signed bytes again while they can still land — this can never buy twice
+              if (h <= lastValidBlockHeight && broadcast.state !== 'sending' && signed.rawTransaction !== null) {
+                withTimeout(
+                  getConnection!().sendRawTransaction(signed.rawTransaction, {skipPreflight: false, maxRetries: 2}),
+                  RPC_READ_TIMEOUT_MS,
+                  'presale re-broadcast',
+                ).catch(() => undefined);
+              }
+            } else {
+              // D10: past the margin it can no longer land. One look through history, made AFTER that height.
+              const landed = await lookUp();
+              if (cancelled) return;
+              if (landed.kind === 'landed') {
+                succeed(landed.signature, landed.slot);
                 return;
               }
+              if (landed.kind === 'none') {
+                dropOpenBuys(issued.current);
+                if (signingStopped.current) {
+                  fail(BUY_LEFT_NOT_REBOUGHT, {retry: false});
+                } else {
+                  // only here may a Retry — the user's choice — sign a new transaction
+                  fail(broadcast.state === 'maybe' ? BUY_MAYBE_SENT_EXPIRED : BUY_EXPIRED);
+                }
+                return;
+              }
+              // could not ask — never "can no longer arrive"; keep watching, ask again at the next check
             }
           } catch {
-            // block-height hiccup — skip this check
+            // no answer — skip this check
           }
         }
 
-        if (!stuckSet && Date.now() - attemptStartMs >= 90_000) {
-          stuckSet = true;
-          setStage('stuck');
+        if (!unreachableSet && Date.now() - lastAnswerMs >= UNREACHABLE_DONE_MS) {
+          unreachableSet = true;
         }
+        // a maybe-sent buy keeps its own copy ("checking") until it lands or expires
+        if (!stuckSet && broadcast.state !== 'maybe' && Date.now() - startMs >= 90_000) {
+          stuckSet = true;
+        }
+        setStage(unreachableSet ? 'unreachable' : watching());
       }
     };
 
@@ -375,6 +521,42 @@ export function PresaleBuyStatusScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [amountBaseUnits, retryCount]);
 
+  // ── May this screen be left? ───────────────────────────────────────────────
+  const inFlight = IN_FLIGHT.includes(stage);
+  /** the loop is still WATCHING a buy that may land (re-review R2: not a `failed` state — its run has ended) */
+  const mayLand = inFlight || stage === 'stuck' || stage === 'unreachable';
+  // Ruling O4: the navigator's Home tab is refused only while a buy is in flight on a screen the user is
+  // still on (modules/presale/openBuys.ts). Slow, unreachable, final, or left with Done: the tab pops.
+  useEffect(() => {
+    setPresaleBuyInFlight(watchOwner, inFlight && !left);
+  }, [watchOwner, inFlight, left]);
+  useEffect(() => () => setPresaleBuyInFlight(watchOwner, false), [watchOwner]);
+
+  /** leave, keep watching (D7): the screen stays mounted and never signs again */
+  const leave = () => {
+    signingStopped.current = true;
+    setLeft(true);
+    onDashboard();
+  };
+  /** leave for good — a final result, or a failed run that watches nothing: the navigator removes this screen */
+  const close = () => {
+    signingStopped.current = true;
+    onClose();
+  };
+  const done = mayLand ? leave : close;
+  const openSolscan = () => {
+    if (signature) {
+      Linking.openURL(getExplorerUrl(signature)).catch(() => {});
+    }
+  };
+  /**
+   * Not a failure (ruling 2026-12-04): the run stopped without a verdict on any purchase — "Could not check
+   * yet", "An earlier purchase is still being checked", "An earlier purchase has arrived". Warning ring.
+   */
+  const notice = stage === 'failed' && failedTitle !== null;
+  /** …and of those, the two that are about ANOTHER purchase: this order's figures and hash are not shown */
+  const earlierNotice = stage === 'failed' && earlierSignature !== null;
+
   // ── Derived display values ─────────────────────────────────────────────────
   const truncatedSig =
     signature && signature.length > 16
@@ -383,11 +565,16 @@ export function PresaleBuyStatusScreen({
 
   // ── Per-stage copy ─────────────────────────────────────────────────────────
   const COPY: Record<Stage, {label: string; sub: string; warn?: boolean}> = {
-    submitting:   {label: 'Order pending', sub: 'Submitted to Solana mainnet · waiting for first confirmation'},
+    // "Nothing has been sent yet" only while nothing was ever signed
+    submitting:   issuedAny ? {label: BUY_RESENDING, sub: BUY_RESENDING_SUB} : {label: BUY_PREPARING, sub: TX_PREPARING_SUB},
+    sending:      {label: BUY_SENDING, sub: BUY_SENDING_SUB},
     broadcasting: {label: 'Order pending', sub: 'Submitted to Solana mainnet · waiting for first confirmation'},
+    checking:     {label: TX_MAYBE_SENT, sub: BUY_MAYBE_SENT_SUB, warn: true},
+    unreachable:  {label: TX_UNREACHABLE, sub: BUY_UNREACHABLE_SUB, warn: true},
     success:      {label: 'Purchase complete', sub: 'Confirmed on Solana mainnet'},
-    failed:       {label: 'Purchase failed', sub: errorMessage ?? 'The transaction did not go through.'},
-    stuck:        {label: 'Taking longer than usual', sub: 'Network is congested · the tx is in the mempool but hasn\'t been included yet', warn: true},
+    // never "Purchase failed" while a buy may still land: those states carry their own title
+    failed:       {label: failedTitle ?? 'Purchase failed', sub: errorMessage ?? 'The transaction did not go through.'},
+    stuck:        {label: 'Taking longer than usual', sub: BUY_STUCK_SUB, warn: true},
   };
   const copy = COPY[stage];
 
@@ -426,7 +613,7 @@ export function PresaleBuyStatusScreen({
       <ScrollView contentContainerClassName="flex-grow items-center px-5 pb-8">
         {/* Hero */}
         <View className="items-center justify-center py-8 gap-5 w-full">
-          <StatusRing stage={stage} />
+          <StatusRing stage={stage} notice={notice} />
           <Text variant="h1" className="text-center">
             {copy.label}
           </Text>
@@ -439,31 +626,33 @@ export function PresaleBuyStatusScreen({
         </View>
 
         {/* NOC figure card — the bought NOC (success) or the order amount (pending) */}
-        <View className="w-full bg-bg-surface-1 rounded-2xl p-5 items-center gap-3 mt-2">
-          <Text variant="overline" className="text-fg-tertiary">
-            {stage === 'success' ? 'You received' : 'You buy'}
-          </Text>
-          <View className="flex-row items-baseline gap-2">
-            <Text className="text-fg-primary font-geist-semibold" style={{fontSize: 28}}>
-              ≈ {formatNoc(nocEstimate)}
+        {earlierNotice ? null : (
+          <View testID="presale-status-figure" className="w-full bg-bg-surface-1 rounded-2xl p-5 items-center gap-3 mt-2">
+            <Text variant="overline" className="text-fg-tertiary">
+              {stage === 'success' ? 'You received' : 'You buy'}
             </Text>
-            <Text variant="body" className="text-fg-secondary">
-              NOC
+            <View className="flex-row items-baseline gap-2">
+              <Text className="text-fg-primary font-geist-semibold" style={{fontSize: 28}}>
+                ≈ {formatNoc(nocEstimate)}
+              </Text>
+              <Text variant="body" className="text-fg-secondary">
+                NOC
+              </Text>
+            </View>
+            <Text variant="caption" className="text-fg-tertiary">
+              Paid{' '}
+              {isSol
+                ? `${formatSol(solAmount)} SOL${solUsd > 0 ? ` · ~$${formatUsd(usdValue)}` : ''}`
+                : `${formatStable(stableAmount)} ${paymentToken}`}
             </Text>
           </View>
-          <Text variant="caption" className="text-fg-tertiary">
-            Paid{' '}
-            {isSol
-              ? `${formatSol(solAmount)} SOL${solUsd > 0 ? ` · ~$${formatUsd(usdValue)}` : ''}`
-              : `${formatStable(stableAmount)} ${paymentToken}`}
-          </Text>
-        </View>
+        )}
 
         {/* Receipt grid */}
         <View className="w-full bg-bg-surface-1 rounded-lg px-5 mt-3">
           <MetaRow label="Stage" value={`Stage ${displayStage} · $${formatUsd(stagePriceUsd)}/NOC`} isFirst />
           {publicKey ? <MetaRow label="Buyer" value={formatAddress(publicKey)} mono /> : null}
-          {signature ? (
+          {signature && !earlierNotice ? (
             <>
               <MetaRow label="Tx hash" value={truncatedSig} mono onCopy={handleCopySig} />
               <MetaRow label="Slot" value={slot != null ? String(slot) : '—'} mono />
@@ -476,11 +665,18 @@ export function PresaleBuyStatusScreen({
 
       {/* Sticky footer */}
       <View className="px-6 pb-2 pt-2 gap-2">
-        {(stage === 'submitting' || stage === 'broadcasting') ? (
+        {inFlight ? (
           <>
-            <Button label="Order pending…" variant="primary" disabled onPress={() => {}} />
+            {/* no Retry and no Done while a signed buy could still land — the footer only waits */}
+            <Button
+              label={stage === 'submitting' ? TX_PREPARING_CTA : stage === 'sending' ? BUY_SENDING_CTA : stage === 'checking' ? TX_MAYBE_SENT_CTA : 'Order pending…'}
+              variant="primary"
+              disabled
+              testID="presale-status-wait"
+              onPress={() => {}}
+            />
             <Text variant="caption" className="text-fg-tertiary text-center">
-              Don't close the app · this usually takes 8–12 s
+              {stage === 'checking' ? TX_MAYBE_SENT_CAPTION : "Don't close the app · this usually takes 8–12 s"}
             </Text>
           </>
         ) : stage === 'success' ? (
@@ -493,57 +689,49 @@ export function PresaleBuyStatusScreen({
                 onPress={() => {
                   if (onViewDetails && signature) {
                     onViewDetails(signature);
-                  } else if (signature) {
-                    Linking.openURL(getExplorerUrl(signature)).catch(() => {});
+                  } else {
+                    openSolscan();
                   }
                 }}
               />
             </View>
             <View className="flex-1">
-              <Button
-                label="Done"
-                variant="primary"
-                testID="presale-status-done"
-                onPress={onDashboard}
-              />
+              <Button label="Done" variant="primary" testID="presale-status-done" onPress={done} />
             </View>
           </View>
-        ) : stage === 'failed' ? (
-          <>
-            <Button
-              label="Retry"
-              variant="primary"
-              testID="presale-status-retry"
-              onPress={() => {
-                if (submitInFlight.current) return;
-                setRetryCount(c => c + 1);
-              }}
-            />
-            <Button
-              label="Cancel"
-              variant="secondary"
-              testID="presale-status-cancel"
-              onPress={onDashboard}
-            />
-          </>
         ) : (
-          /* stuck */
+          /* failed · unreachable · stuck — the same shape: the one outside check, Retry where it is safe, Done */
           <>
-            <Pressable
-              onPress={() => {
-                if (signature) {
-                  Linking.openURL(getExplorerUrl(signature)).catch(() => {});
-                }
-              }}>
-              <Text className="text-accent-transparent text-center">
-                View on Solscan →
-              </Text>
-            </Pressable>
+            {earlierNotice && earlierSignature ? (
+              /* the earlier purchase's own link — labelled as such, never shown as this order's Tx hash */
+              <Pressable
+                testID="presale-status-earlier-solscan"
+                onPress={() => {
+                  Linking.openURL(getExplorerUrl(earlierSignature)).catch(() => {});
+                }}>
+                <Text className="text-accent-transparent text-center">{BUY_EARLIER_SOLSCAN_LINK}</Text>
+              </Pressable>
+            ) : signature ? (
+              <Pressable onPress={openSolscan} testID="presale-status-solscan">
+                <Text className="text-accent-transparent text-center">{BUY_SOLSCAN_LINK}</Text>
+              </Pressable>
+            ) : null}
+            {stage === 'failed' && !notRetryable ? (
+              <Button
+                label="Retry"
+                variant="primary"
+                testID="presale-status-retry"
+                onPress={() => {
+                  if (submitInFlight.current) return;
+                  setRetryCount(c => c + 1);
+                }}
+              />
+            ) : null}
             <Button
               label="Done"
-              variant="primary"
+              variant={stage === 'failed' && !notRetryable ? 'secondary' : 'primary'}
               testID="presale-status-done"
-              onPress={onDashboard}
+              onPress={done}
             />
           </>
         )}
@@ -553,19 +741,19 @@ export function PresaleBuyStatusScreen({
 }
 
 // ── StatusRing sub-component ──────────────────────────────────────────────────
-function StatusRing({stage}: {stage: Stage}) {
+function StatusRing({stage, notice}: {stage: Stage; notice: boolean}) {
   if (stage === 'success') return (
     <View className="w-32 h-32 rounded-full items-center justify-center border-2 border-success bg-[rgba(63,214,139,0.12)]">
       <Check size={56} color="#3FD68B" strokeWidth={2} />
     </View>
   );
-  if (stage === 'failed') return (
-    <View className="w-32 h-32 rounded-full items-center justify-center border-2 border-danger bg-[rgba(248,113,113,0.10)]">
+  if (stage === 'failed' && !notice) return (
+    <View testID="presale-status-ring-failed" className="w-32 h-32 rounded-full items-center justify-center border-2 border-danger bg-[rgba(248,113,113,0.10)]">
       <X size={56} color="#F87171" strokeWidth={2} />
     </View>
   );
-  if (stage === 'stuck') return (
-    <View className="w-32 h-32 rounded-full items-center justify-center bg-[rgba(242,181,59,0.08)]" style={{borderWidth: 1.5, borderColor: '#F2B53B', borderStyle: 'dashed'}}>
+  if (stage === 'stuck' || stage === 'unreachable' || (stage === 'failed' && notice)) return (
+    <View testID="presale-status-ring-warning" className="w-32 h-32 rounded-full items-center justify-center bg-[rgba(242,181,59,0.08)]" style={{borderWidth: 1.5, borderColor: '#F2B53B', borderStyle: 'dashed'}}>
       <AlertTriangle size={52} color="#F2B53B" strokeWidth={1.75} />
     </View>
   );

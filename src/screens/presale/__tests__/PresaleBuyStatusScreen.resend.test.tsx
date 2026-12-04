@@ -1,0 +1,612 @@
+/**
+ * presale-buy-resend (2026-11-29). A presale buy is real mainnet money: one probe per way it could be bought
+ * twice or lost. Real timers; only Date.now is moved (no jest fake timers: they hang with async act on
+ * Node 22 CI). Bounded reads end after at most 300 ms here.
+ */
+import React from 'react';
+import {render, waitFor, fireEvent, act} from '@testing-library/react-native';
+import {SafeAreaProvider} from 'react-native-safe-area-context';
+import {QueryClient, QueryClientProvider} from '@tanstack/react-query';
+
+jest.mock('../../../modules/solana/withTimeout', () => {
+  const actual = jest.requireActual('../../../modules/solana/withTimeout') as typeof import('../../../modules/solana/withTimeout');
+  return {...actual, withTimeout: <T,>(p: Promise<T>, ms: number, label?: string) => actual.withTimeout(p, Math.min(ms, 300), label)};
+});
+const mockSubmitSol = jest.fn();
+const mockSubmitStable = jest.fn();
+jest.mock('../../../modules/presale/presaleBuyModule', () => ({
+  submitPresaleBuySol: (...a: unknown[]) => mockSubmitSol(...a),
+  submitPresaleBuyStablecoin: (...a: unknown[]) => mockSubmitStable(...a),
+  estimateNocForSol: () => 1000,
+  estimateNocForUsd: () => 1000,
+}));
+jest.mock('../../../modules/keyDerivation/derivationScheme', () => ({loadTransparentScheme: () => ({kind: 'slip10', account: 0})}));
+const mockRecord = jest.fn(async (_rec: unknown) => undefined);
+jest.mock('../../../modules/presale/presaleModule', () => ({recordPresalePurchase: (rec: unknown) => mockRecord(rec)}));
+jest.mock('../../../hooks/useResolvedPrices', () => ({useResolvedPrices: () => ({prices: {native: {usd: 100}}, havePrices: true})}));
+const mockStatus = jest.fn();
+const mockHeight = jest.fn();
+const mockResend = jest.fn();
+jest.mock('../../../modules/solana/connection', () => ({
+  getConnection: () => ({getSignatureStatus: mockStatus, getBlockHeight: mockHeight, sendRawTransaction: mockResend}),
+}));
+jest.mock('../../../store/mmkv/instances', () => ({
+  mmkvPublic: {set: jest.fn(), getString: jest.fn(), getBoolean: jest.fn().mockReturnValue(false), remove: jest.fn()},
+  mmkvSecure: jest.fn().mockReturnValue(null),
+  initSecureMmkv: jest.fn(),
+  onSecureMmkvReady: jest.fn(),
+  onSecureMmkvReset: jest.fn(),
+}));
+
+import {PresaleBuyStatusScreen} from '../PresaleBuyStatusScreen';
+import {useWalletStore} from '../../../store/zustand/walletStore';
+import {useReferralCaptureStore} from '../../../store/zustand/referralCaptureStore';
+import {usePresaleOpenBuyStore} from '../../../store/zustand/presaleOpenBuyStore';
+import {addOpenBuy, listOpenBuys, settleOpenBuys, presaleBuyInFlight} from '../../../modules/presale/openBuys';
+
+const {SendMaybeSentError} = jest.requireActual('../../../modules/solana/landedSignature') as typeof import('../../../modules/solana/landedSignature');
+const {BackHandler, Alert} = jest.requireActual('react-native') as typeof import('react-native');
+
+const BUYER = 'Buyer1111111111111111111111111111111111111';
+const REF = 'Ref11111111111111111111111111111111111111111';
+const RAW = new Uint8Array([1, 2, 3]);
+const sent = (signature: string, lastValidBlockHeight: number, effectiveReferrerAddress: string | null = null) => ({signature, lastValidBlockHeight, effectiveReferrerAddress});
+const maybeSent = (signature: string, lastValidBlockHeight: number, referrer: string | null) =>
+  Object.assign(new SendMaybeSentError(signature, lastValidBlockHeight, new Error('socket hang up')), {effectiveReferrerAddress: referrer});
+/** a signer as Task 1 built it: it reports the signed buy first; then its broadcast ends as told */
+const signs =
+  (signature: string, lastValidBlockHeight: number, referrer: string | null, end: 'accepted' | 'maybe' | 'never') =>
+  async (...a: unknown[]) => {
+    const opts = a[a.length - 1] as {onSigned?: (s: object) => void} | undefined;
+    opts?.onSigned?.({signature, lastValidBlockHeight, effectiveReferrerAddress: referrer, rawTransaction: RAW});
+    if (end === 'never') return new Promise(() => undefined);
+    if (end === 'maybe') throw maybeSent(signature, lastValidBlockHeight, referrer);
+    return sent(signature, lastValidBlockHeight, referrer);
+  };
+const NOT_FOUND = {value: null};
+const confirmed = (slot: number) => ({value: {confirmationStatus: 'confirmed', slot}});
+const LANDED_FAILED = {value: {confirmationStatus: 'confirmed', slot: 9, err: {InstructionError: [0, 'Custom']}}};
+const rpcDown = async () => {
+  throw new Error('rpc down');
+};
+const never = () => new Promise<never>(() => undefined);
+/** the poll is cache-only (no config); every decision goes through the history look-up */
+const statusBy = (poll: (sig: string) => unknown, history: (sig: string) => unknown) =>
+  mockStatus.mockImplementation(async (sig: string, cfg?: {searchTransactionHistory?: boolean}) => (cfg?.searchTransactionHistory ? history(sig) : poll(sig)));
+const openBuy = (signature: string, lastValidBlockHeight: number) => ({
+  signature,
+  lastValidBlockHeight,
+  record: {txHash: signature, buyerAddress: BUYER, paymentToken: 'SOL' as const, paymentAmount: 1, nocAmount: 1000, usdValue: 100, stage: 1},
+});
+
+let backHandlers: Array<() => boolean | null | undefined> = [];
+let addListener: jest.SpyInstance;
+let alertSpy: jest.SpyInstance;
+let nowSpy: jest.SpyInstance | null = null;
+const jumpClock = (ms: number) => {
+  const realNow = Date.now.bind(Date);
+  nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + ms);
+};
+const tick = (ms: number) => act(async () => void (await new Promise(r => setTimeout(r, ms))));
+
+interface Handlers {
+  onDashboard: jest.Mock;
+  onClose: jest.Mock;
+}
+const screen = (h: Handlers, paymentToken: 'SOL' | 'USDC' = 'SOL') => (
+  <QueryClientProvider client={new QueryClient()}>
+    <SafeAreaProvider initialMetrics={{insets: {top: 0, bottom: 0, left: 0, right: 0}, frame: {x: 0, y: 0, width: 0, height: 0}}}>
+      <PresaleBuyStatusScreen paymentToken={paymentToken} amountBaseUnits="1000000000" onDashboard={h.onDashboard} onClose={h.onClose} />
+    </SafeAreaProvider>
+  </QueryClientProvider>
+);
+const show = (paymentToken: 'SOL' | 'USDC' = 'SOL') => {
+  const h: Handlers = {onDashboard: jest.fn(), onClose: jest.fn()};
+  return {...render(screen(h, paymentToken)), ...h};
+};
+
+beforeEach(() => {
+  mockSubmitSol.mockReset();
+  mockSubmitStable.mockReset();
+  mockStatus.mockReset();
+  mockHeight.mockReset();
+  mockResend.mockReset().mockResolvedValue('x');
+  mockRecord.mockClear();
+  usePresaleOpenBuyStore.setState({buys: [], recorded: []});
+  useWalletStore.setState({publicKey: BUYER});
+  useReferralCaptureStore.getState().clearCapturedReferrer();
+  backHandlers = [];
+  addListener = jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_e, h) => {
+    backHandlers.push(h);
+    return {remove: () => (backHandlers = backHandlers.filter(x => x !== h))};
+  });
+  alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+});
+afterEach(() => {
+  addListener.mockRestore();
+  alertSpy.mockRestore();
+  nowSpy?.mockRestore();
+  nowSpy = null;
+});
+
+describe('C2 — the copy is true at every moment and nothing can hang the screen', () => {
+  it('3a: before signing "Preparing your order…" / "Nothing has been sent yet"; once signed "Sending your order…" (never "Nothing has been sent yet"), the buy is in the registry; accepted → "Order pending"', async () => {
+    let release: () => void = () => undefined;
+    mockSubmitSol.mockImplementationOnce(async (...a: unknown[]) => {
+      await new Promise<void>(res => (release = res));
+      return signs('P1', 1000, null, 'never')(...a);
+    });
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Preparing your order…')).toBeTruthy());
+    expect(r.getByText('Nothing has been sent yet')).toBeTruthy();
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    await act(async () => release());
+    await waitFor(() => expect(r.getByText('Sending your order…')).toBeTruthy());
+    expect(r.queryByText('Nothing has been sent yet')).toBeNull();
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
+    r.unmount();
+
+    mockSubmitSol.mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    usePresaleOpenBuyStore.setState({buys: [], recorded: []});
+    const s = show();
+    await waitFor(() => expect(s.getByText('Order pending')).toBeTruthy());
+    s.unmount();
+  });
+
+  it('3b (Review Focus 4, RV2): the signer never returns after signing → the buy is watched anyway: it confirms → "Purchase complete", recorded once', async () => {
+    useReferralCaptureStore.getState().setCapturedReferrer(REF);
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, REF, 'never'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Sending your order…')).toBeTruthy());
+    // watched from the registry, not only from this screen's memory
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
+    mockStatus.mockResolvedValue(confirmed(41));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(r.getByText('41')).toBeTruthy();
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', buyerAddress: BUYER, paymentToken: 'SOL', referrerAddress: REF}));
+    expect(useReferralCaptureStore.getState().capturedReferrer).toBeNull();
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    r.unmount();
+  });
+
+  it('3c (RV1): reads that never settle are bounded → after UNREACHABLE_DONE_MS "Can\'t reach the network", Done and the Solscan link, no Retry', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockImplementation(never);
+    mockHeight.mockImplementation(never);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    jumpClock(121_000);
+    await waitFor(() => expect(r.getByText("Can't reach the network")).toBeTruthy(), {timeout: 10_000});
+    expect(r.getByText('This purchase may still arrive. Wait a few minutes, then check your allocation on the Presale screen before buying again.')).toBeTruthy();
+    expect(r.getByTestId('presale-status-done')).toBeTruthy();
+    expect(r.getByTestId('presale-status-solscan')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    r.unmount();
+  }, 30_000);
+});
+
+describe('finding 2 — a broadcast that failed after signing is watched, never bought again while it can land', () => {
+  it('3d: "May have been sent — checking", no Retry, no Done; it confirms → recorded with the referrer the error carried; 1 signature', async () => {
+    mockSubmitSol.mockRejectedValueOnce(maybeSent('P1', 1000, REF)); // a signer that only throws (no onSigned)
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(r.queryByText('Purchase failed')).toBeNull();
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(r.queryByTestId('presale-status-done')).toBeNull();
+    mockStatus.mockResolvedValue(confirmed(70));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', referrerAddress: REF}));
+    r.unmount();
+  });
+
+  it('3e (probe: broadcast throws, then Retry): no Retry until past the margin AND not found; the Retry asks about that signature in history before signing', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, null, 'maybe')).mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    await waitFor(() => expect(mockHeight).toHaveBeenCalled(), {timeout: 15_000});
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    mockHeight.mockResolvedValue(100);
+    await waitFor(() => expect(r.getByText(/can no longer arrive\. No funds were sent\. Tap Retry/)).toBeTruthy(), {timeout: 15_000});
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    const before = mockStatus.mock.calls.length;
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
+    expect(mockStatus.mock.calls.slice(before).some(c => c[0] === 'P1' && (c[1] as {searchTransactionHistory?: boolean} | undefined)?.searchTransactionHistory === true)).toBe(true);
+    r.unmount();
+  }, 45_000);
+
+  it('3f (probe): it expired but DID land (the poll never saw it) → adopted at expiry, recorded, never offered as a Retry', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, null, 'maybe'));
+    statusBy(() => NOT_FOUND, sig => (sig === 'P1' ? confirmed(88) : NOT_FOUND));
+    mockHeight.mockResolvedValue(100);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy(), {timeout: 15_000});
+    expect(r.getByText('88')).toBeTruthy();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1'}));
+    r.unmount();
+  }, 30_000);
+
+  it('3g (probe: unknown look-up): every status read rejects, the height says expired → still checking; no "No funds were sent", no Retry, the buy stays in the registry', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, null, 'maybe'));
+    mockStatus.mockImplementation(rpcDown);
+    mockHeight.mockResolvedValue(100);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    await waitFor(() => expect(mockHeight.mock.calls.length).toBeGreaterThanOrEqual(2), {timeout: 15_000});
+    expect(r.getByText('May have been sent — checking')).toBeTruthy();
+    expect(r.queryByText(/No funds were sent/)).toBeNull();
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
+    r.unmount();
+  }, 30_000);
+
+  it('3h: a maybe-sent error with no referrer field is still watched; recorded with no referrer', async () => {
+    mockSubmitSol.mockRejectedValueOnce(new SendMaybeSentError('P1', 1000, new Error('timeout')));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    mockStatus.mockResolvedValue(confirmed(5));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect((mockRecord.mock.calls[0][0] as {referrerAddress?: string}).referrerAddress).toBeUndefined();
+    r.unmount();
+  });
+
+  it('3i (control): an error before signing is "Purchase failed" with Retry at once; nothing in the registry', async () => {
+    mockSubmitSol.mockRejectedValueOnce(new Error('rpc down'));
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    expect(r.getByTestId('presale-status-retry')).toBeTruthy();
+    expect(r.queryByText('May have been sent — checking')).toBeNull();
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    // a real failure keeps the red ring and this order's figures (the control for 3p / 3t)
+    expect(r.getByTestId('presale-status-ring-failed')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-ring-warning')).toBeNull();
+    expect(r.getByTestId('presale-status-figure')).toBeTruthy();
+    r.unmount();
+  });
+
+  it('3j: maybe-sent and nothing answers for UNREACHABLE_DONE_MS → "Can\'t reach the network", only Done', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, null, 'maybe'));
+    mockStatus.mockImplementation(rpcDown);
+    mockHeight.mockImplementation(rpcDown);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(r.queryByTestId('presale-status-done')).toBeNull();
+    jumpClock(121_000);
+    await waitFor(() => expect(r.getByText("Can't reach the network")).toBeTruthy(), {timeout: 5_000});
+    expect(r.getByTestId('presale-status-done')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    r.unmount();
+  }, 20_000);
+
+  it('3k (review I5): the stablecoin branch — USDC maybe-sent is watched and recorded as USDC', async () => {
+    mockSubmitStable.mockImplementationOnce(signs('U1', 1000, null, 'maybe'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show('USDC');
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(mockSubmitStable.mock.calls[0][0]).toBe('USDC');
+    mockStatus.mockResolvedValue(confirmed(12));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'U1', paymentToken: 'USDC'}));
+    expect(mockSubmitSol).not.toHaveBeenCalled();
+    r.unmount();
+  });
+});
+
+describe('D12 — one authorisation, one signature', () => {
+  it('3l (probe): the buy expires and is not on chain → NO second signature by itself: "Transaction expired" + Retry; while it was valid the SAME bytes were re-sent', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, null, 'accepted')).mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(5); // still valid
+    const r = show();
+    await waitFor(() => expect(mockResend).toHaveBeenCalled(), {timeout: 15_000});
+    expect(mockResend.mock.calls[0][0]).toBe(RAW);
+    expect(r.getByText('Order pending')).toBeTruthy();
+    mockHeight.mockResolvedValue(100);
+    await waitFor(() => expect(r.getByText(/Transaction expired/)).toBeTruthy(), {timeout: 15_000});
+    expect(r.getByTestId('presale-status-retry')).toBeTruthy();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    expect(mockRecord).not.toHaveBeenCalled();
+    r.unmount();
+  }, 45_000);
+
+  it('3m (D10): expired but INSIDE the 30-block margin → nothing is concluded and nothing is re-sent; past it → expired', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(40); // 10 + 30: expired, inside the margin
+    const r = show();
+    await waitFor(() => expect(mockHeight.mock.calls.length).toBeGreaterThanOrEqual(2), {timeout: 20_000});
+    expect(r.getByText('Order pending')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(mockResend).not.toHaveBeenCalled();
+    mockHeight.mockResolvedValue(41);
+    await waitFor(() => expect(r.getByText(/Transaction expired/)).toBeTruthy(), {timeout: 15_000});
+    r.unmount();
+  }, 45_000);
+});
+
+describe('finding 3 — an adopted buy is recorded like a watched one', () => {
+  it('3n: at expiry the look-up finds it on chain → success, its slot, ONE record with its referrer, the capture cleared, 1 signature', async () => {
+    useReferralCaptureStore.getState().setCapturedReferrer(REF);
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, REF, 'accepted'));
+    statusBy(() => NOT_FOUND, sig => (sig === 'P1' ? confirmed(77) : NOT_FOUND));
+    mockHeight.mockResolvedValue(100);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy(), {timeout: 15_000});
+    expect(r.getByText('77')).toBeTruthy();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', referrerAddress: REF}));
+    expect(useReferralCaptureStore.getState().capturedReferrer).toBeNull();
+    r.unmount();
+  }, 30_000);
+
+  it('3o: "expired" was a lagging node — the Retry finds the buy on chain → adopted and recorded, nothing is signed', async () => {
+    let visible = false;
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, null, 'accepted')).mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    statusBy(() => NOT_FOUND, sig => (sig === 'P1' && visible ? confirmed(31) : NOT_FOUND));
+    mockHeight.mockResolvedValue(100);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy(), {timeout: 15_000});
+    visible = true;
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    // the entry was dropped at "expired", so the screen records it from what it kept
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', buyerAddress: BUYER}));
+    r.unmount();
+  }, 30_000);
+
+  it('3p: a Retry whose look-up cannot be answered → "Could not check yet" (never "Purchase failed"), nothing signed', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy());
+    mockStatus.mockImplementation(rpcDown);
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText('Could not check yet')).toBeTruthy());
+    expect(r.queryByText('Purchase failed')).toBeNull();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    // not a failure: the warning ring, never the red X; it is this screen's own order, so its figures stay
+    expect(r.getByTestId('presale-status-ring-warning')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-ring-failed')).toBeNull();
+    expect(r.getByTestId('presale-status-figure')).toBeTruthy();
+    // re-review R2: the run has ended and nothing is watched — Done CLOSES the screen (it used to stay forever)
+    expect(presaleBuyInFlight()).toBe(false);
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    expect(r.onClose).toHaveBeenCalledTimes(1);
+    expect(r.onDashboard).not.toHaveBeenCalled();
+    r.unmount();
+  });
+});
+
+describe('finding 1 — after Done the screen watches and records, and never signs', () => {
+  it('3q (probe, review I5): Done, then Retry on the same still-mounted screen → refused ("closed before it finished"), no Retry button, 1 signature', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted')).mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy());
+    fireEvent.press(r.getByTestId('presale-status-done')); // the navigator would pop; here the screen stays
+    expect(r.onClose).toHaveBeenCalledTimes(1);
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText(/closed before it finished/)).toBeTruthy());
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    r.unmount();
+  });
+
+  it('3r: Done on "Taking longer than usual" (keeps the screen), and the buy lands afterwards → "Purchase complete", recorded once', async () => {
+    useReferralCaptureStore.getState().setCapturedReferrer(REF);
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, REF, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    expect(r.getByText('It has not been confirmed yet.')).toBeTruthy();
+    expect(r.queryByText(/mempool/)).toBeNull();
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    expect(r.onDashboard).toHaveBeenCalledTimes(1);
+    expect(r.onClose).not.toHaveBeenCalled();
+    mockStatus.mockResolvedValue(confirmed(55));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy(), {timeout: 15_000}); // a left screen polls every 5 s
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', referrerAddress: REF}));
+    r.unmount();
+  }, 30_000);
+
+  it('3s (review I5): the screen unmounts while the Retry look-up is pending; the look-up then says "not found" → nothing is signed', async () => {
+    let answer: (v: unknown) => void = () => undefined;
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted')).mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy());
+    statusBy(() => NOT_FOUND, () => new Promise(res => (answer = res)));
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await tick(50);
+    r.unmount();
+    answer(NOT_FOUND);
+    await tick(200);
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('I3 — a buy this screen did not issue blocks a new signature until the chain answers', () => {
+  it('3t (Review Focus 5): an open earlier buy → "An earlier purchase is still being checked", nothing signed, warning ring, no figures of the new order, the earlier purchase\'s own link; once it has arrived → said so, recorded once, still nothing signed; once the registry is clear → Retry signs', async () => {
+    addOpenBuy(openBuy('OLD', 1000));
+    mockSubmitSol.mockImplementation(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('An earlier purchase is still being checked')).toBeTruthy());
+    expect(r.getByText('It may still arrive, so nothing new was signed. Try again in a moment.')).toBeTruthy();
+    expect(mockSubmitSol).not.toHaveBeenCalled();
+    // not a failure, and not this order's transaction: warning ring, no figures, no Tx hash — only the
+    // earlier purchase's own, labelled link
+    const notAFailure = (v: typeof r) => {
+      expect(v.getByTestId('presale-status-ring-warning')).toBeTruthy();
+      expect(v.queryByTestId('presale-status-ring-failed')).toBeNull();
+      expect(v.queryByTestId('presale-status-figure')).toBeNull();
+      expect(v.queryByText('Tx hash')).toBeNull();
+      expect(v.queryByText('OLD')).toBeNull();
+      expect(v.queryByTestId('presale-status-solscan')).toBeNull();
+      expect(v.getByTestId('presale-status-earlier-solscan')).toBeTruthy();
+      expect(v.getByText('View the earlier purchase on Solscan →')).toBeTruthy();
+    };
+    notAFailure(r);
+    fireEvent.press(r.getByTestId('presale-status-done')); // re-review R2: this state closes too
+    expect(r.onClose).toHaveBeenCalledTimes(1);
+    expect(r.onDashboard).not.toHaveBeenCalled();
+    r.unmount();
+
+    statusBy(() => NOT_FOUND, sig => (sig === 'OLD' ? confirmed(3) : NOT_FOUND));
+    const s = show();
+    await waitFor(() => expect(s.getByText('An earlier purchase has arrived')).toBeTruthy());
+    notAFailure(s);
+    expect(s.queryByTestId('presale-status-retry')).toBeNull();
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'OLD'}));
+    expect(mockSubmitSol).not.toHaveBeenCalled();
+    s.unmount();
+
+    const t = show(); // the registry is clear now
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(1));
+    t.unmount();
+  });
+});
+
+describe('reviewer note (Task 2) — the settle result is a snapshot from before its awaits', () => {
+  it('3z: an earlier buy is found dead, but another buy was signed while it was being asked about → nothing signed, "still being checked"', async () => {
+    let answer: (v: unknown) => void = () => undefined;
+    addOpenBuy(openBuy('OLD', 10));
+    mockSubmitSol.mockImplementation(signs('P1', 1000, null, 'accepted'));
+    statusBy(() => NOT_FOUND, () => new Promise(res => (answer = res)));
+    mockHeight.mockResolvedValue(100); // OLD is past its margin: a 'none' drops it
+    const r = show();
+    await waitFor(() => expect(mockStatus).toHaveBeenCalled());
+    addOpenBuy(openBuy('NEW', 1000)); // signed meanwhile by another screen
+    await act(async () => answer(NOT_FOUND));
+    await waitFor(() => expect(r.getByText('An earlier purchase is still being checked')).toBeTruthy());
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['NEW']);
+    expect(mockSubmitSol).not.toHaveBeenCalled();
+    r.unmount();
+  });
+});
+
+describe('copy and the in-flight flag', () => {
+  it('3u: a Retry after an issued attempt says "Trying again…", never "Nothing has been sent yet"', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted')).mockImplementationOnce(() => new Promise(() => undefined));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy());
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
+    expect(r.getByText('Trying again…')).toBeTruthy();
+    expect(r.queryByText('Nothing has been sent yet')).toBeNull();
+    r.unmount();
+  });
+
+  it('3v (ruling O4): the in-flight flag is set only while preparing / sending / pending / checking — not when slow, not on success, not after unmount', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    expect(presaleBuyInFlight()).toBe(true);
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    expect(presaleBuyInFlight()).toBe(false);
+    mockStatus.mockResolvedValue(confirmed(1));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(presaleBuyInFlight()).toBe(false);
+    r.unmount();
+
+    mockSubmitSol.mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    const s = show();
+    await waitFor(() => expect(presaleBuyInFlight()).toBe(true));
+    s.unmount();
+    expect(presaleBuyInFlight()).toBe(false);
+  }, 20_000);
+});
+
+describe('re-review r3 — the Home tab is not refused for a screen the user has left', () => {
+  it('3y (ruling O4, the `!left` half): maybe-sent → "Can\'t reach the network" → Done → the network answers again → the left screen is "checking" (in flight) underneath, but the flag stays false', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'maybe'));
+    mockStatus.mockImplementation(rpcDown);
+    mockHeight.mockImplementation(rpcDown);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(presaleBuyInFlight()).toBe(true); // positive control: on the screen, in flight
+    jumpClock(121_000);
+    await waitFor(() => expect(r.getByText("Can't reach the network")).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    expect(r.onDashboard).toHaveBeenCalledTimes(1);
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0); // the network is back; the buy is still valid
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy(), {timeout: 15_000}); // a left screen polls every 5 s
+    expect(presaleBuyInFlight()).toBe(false);
+    r.unmount();
+  }, 40_000);
+});
+
+describe('re-review r2 — one POST per signature; an error is final only once confirmed', () => {
+  it('3w (R1): Done on "Taking longer than usual"; a settle elsewhere (confirm screen / dashboard) records the buy; the still-mounted screen then sees it confirmed → "Purchase complete" and STILL one record', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, REF, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    mockStatus.mockResolvedValue(confirmed(60));
+    const settled = await settleOpenBuys(BUYER);
+    expect(settled.landed.map(b => b.signature)).toEqual(['P1']);
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy(), {timeout: 15_000});
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', referrerAddress: REF}));
+    r.unmount();
+  }, 30_000);
+
+  it('3x (R6): an error seen only at "processed" is not final — still pending, still in the registry, no Retry; confirmed with the error → "Purchase failed" + Retry, the entry gone', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue({value: {confirmationStatus: 'processed', slot: 9, err: {InstructionError: [0, 'Custom']}}});
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    await tick(1_500); // three polls
+    expect(r.getByText('Order pending')).toBeTruthy();
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    expect(r.getByTestId('presale-status-retry')).toBeTruthy();
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    r.unmount();
+  });
+});
