@@ -158,7 +158,12 @@ export function presaleBuyInFlight(): boolean {
  * signer can run for a long time (the keychain, then the pre-sign reads) — and the screen that started it can
  * be unmounted meanwhile (session expiry resets to Unlock). This marker outlives the screen: it is released
  * only when the buy is registered or the signer settles (resolves, rejects or throws), NEVER at unmount.
- * Every gate that would allow a new signature refuses while it is pending, exactly as over an open buy.
+ * Every gate that would allow a new signature refuses while it is pending, exactly as over an open buy: both the
+ * confirm screen's and the status screen's pre-sign gate read it.
+ * keychainManager.retrieveSeed() — the biometric prompt — has no timeout, so the marker stays pending for as long
+ * as the prompt is open, plus at most about 48 s of reads. That is deliberate: a timeout there would be wrong,
+ * because the signer could still sign after it. It fails in the safe direction: if the call never returns, every
+ * buy is refused until the app restarts.
  * Not per buyer: a signer that has not signed yet has no record — the cautious choice is to gate every wallet.
  * Not cleared by resetOpenBuys (a wipe): the signer still runs and still may sign; it releases itself.
  */

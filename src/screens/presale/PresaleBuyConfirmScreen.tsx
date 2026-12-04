@@ -1,5 +1,11 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {View, Pressable, ScrollView, ActivityIndicator} from 'react-native';
+import {
+  View,
+  Pressable,
+  ScrollView,
+  ActivityIndicator,
+  Linking,
+} from 'react-native';
 import {SafeAreaView} from 'react-native-safe-area-context';
 import {ArrowLeft, Check, AlertTriangle, ShieldCheck} from 'lucide-react-native';
 import {PublicKey} from '@solana/web3.js';
@@ -15,6 +21,19 @@ import {
   estimateNocForUsd,
 } from '../../modules/presale/presaleBuyModule';
 import type {StablecoinToken} from '../../modules/presale/presaleBuyModule';
+import {
+  listOpenBuys,
+  settleOpenBuys,
+  unregisteredSignPending,
+} from '../../modules/presale/openBuys';
+import {getExplorerUrl} from '../../utils/explorerUrl';
+import {
+  BUY_EARLIER_OPEN_TITLE,
+  BUY_EARLIER_OPEN,
+  BUY_EARLIER_ARRIVED_TITLE,
+  BUY_EARLIER_ARRIVED,
+  BUY_SOLSCAN_LINK,
+} from '../../copy/presaleBuy';
 import {PRESALE_STAGE_PRICES} from '../../constants/presale';
 import type {RootStackParamList} from '../../types/navigation';
 
@@ -138,6 +157,11 @@ export function PresaleBuyConfirmScreen({
   const [simState, setSimState] = useState<SimState>('simulating');
   const [retryCount, setRetryCount] = useState(0);
   const [authorizing, setAuthorizing] = useState(false);
+  /** an earlier signed buy (or a signer not yet registered: no signature) stopped this authorisation */
+  const [earlier, setEarlier] = useState<{
+    kind: 'open' | 'arrived';
+    signature: string | null;
+  } | null>(null);
 
   // Debounce ref — cardinal rule #6: 500ms minimum on flow-advancing CTAs.
   const lastTapRef = useRef(0);
@@ -216,6 +240,37 @@ export function PresaleBuyConfirmScreen({
     lastTapRef.current = now;
     if (authorizing) return;
     setAuthorizing(true);
+
+    // presale-buy-resend (I3): a buy signed earlier — another status screen, or before the app was closed —
+    // that the chain has not answered for, or a signer that has started and not registered its buy yet.
+    // Nothing is authorised over it. The marker is read synchronously, before any await, and again after.
+    if (unregisteredSignPending()) {
+      setEarlier({kind: 'open', signature: null});
+      setAuthorizing(false);
+      return;
+    }
+    const settled = publicKey
+      ? await settleOpenBuys(publicKey)
+      : {landed: [], open: []};
+    if (
+      settled.open.length > 0 ||
+      settled.landed.length > 0 ||
+      unregisteredSignPending() ||
+      (publicKey != null && listOpenBuys(publicKey).length > 0)
+    ) {
+      setEarlier(
+        settled.landed.length > 0 && settled.open.length === 0
+          ? {kind: 'arrived', signature: settled.landed[0].signature}
+          : {
+              kind: 'open',
+              signature:
+                settled.open.length > 0 ? settled.open[0].signature : null,
+            },
+      );
+      setAuthorizing(false);
+      return;
+    }
+    setEarlier(null);
 
     // Navigate to UnlockSend BEFORE awaiting — modal must appear while we wait.
     const authPromise = awaitUserAuth();
@@ -360,6 +415,31 @@ export function PresaleBuyConfirmScreen({
 
       {/* Sticky CTA bar */}
       <View className="px-5 pb-8 pt-3 gap-3 border-t border-bg-surface-2">
+        {earlier ? (
+          <View testID="presale-confirm-earlier" className="gap-1">
+            <Text variant="body-sm" className="text-warning text-center">
+              {earlier.kind === 'open'
+                ? BUY_EARLIER_OPEN_TITLE
+                : BUY_EARLIER_ARRIVED_TITLE}
+            </Text>
+            <Text variant="caption" className="text-fg-secondary text-center">
+              {earlier.kind === 'open' ? BUY_EARLIER_OPEN : BUY_EARLIER_ARRIVED}
+            </Text>
+            {earlier.signature != null ? (
+              <Pressable
+                testID="presale-confirm-earlier-solscan"
+                onPress={() => {
+                  Linking.openURL(
+                    getExplorerUrl(earlier.signature as string),
+                  ).catch(() => {});
+                }}>
+                <Text className="text-accent-transparent text-center">
+                  {BUY_SOLSCAN_LINK}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
         {isFailed ? (
           <>
             <Button
