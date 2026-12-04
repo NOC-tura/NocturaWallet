@@ -208,6 +208,11 @@ export function PresaleBuyStatusScreen({
   const [earlierSignature, setEarlierSignature] = useState<string | null>(null);
   /** some attempt of this screen was signed — a later "submitting" is a Retry */
   const [issuedAny, setIssuedAny] = useState(false);
+  /**
+   * True while the signer runs (it can still be inside its broadcast tries after the poll has already shown a
+   * confirmed error). Retry is disabled meanwhile — a new run must not race the one still signing/sending.
+   */
+  const [signerRunning, setSignerRunning] = useState(false);
 
   const publicKey = useWalletStore(s => s.publicKey);
   const queryClient = useQueryClient();
@@ -234,16 +239,10 @@ export function PresaleBuyStatusScreen({
     ? estimateNocForSol(solAmount, solUsd, stagePriceUsd)
     : estimateNocForUsd(stableAmount, stagePriceUsd);
 
-  // Keep refs to the latest values for use inside the async closures.
-  const signatureRef = useRef<string | null>(null);
-  signatureRef.current = signature;
-
   /** every signature this screen signed, across Retries — asked about before anything is signed again */
   const issued = useRef<string[]>([]);
   /** what the coordinator gets for each of them — handed to the registry as the fallback when it had dropped the entry as dead */
   const records = useRef(new Map<string, PresalePurchaseRecord>());
-  /** True while the signer runs — blocks a second Retry from racing it. */
-  const submitInFlight = useRef(false);
   /**
    * Set by Done / Back in ANY state. Where a buy may still land the screen stays mounted and keeps watching
    * and recording, but from then on it never asks the keychain again.
@@ -324,6 +323,10 @@ export function PresaleBuyStatusScreen({
       // 2. Every open buy of this wallet — this screen's, another status screen's, an earlier run of the app.
       const earlier = await settleOpenBuys(publicKey);
       if (cancelled) return;
+      // Defence only — unreachable today: every path that offers Retry has already removed this screen's own
+      // signatures from the registry (landed → recorded, confirmed error / past-margin 'none' → dropped), and
+      // step 1 adopts an own landed buy first. Kept so a future path that leaves an own entry open still adopts
+      // it as THIS order's success instead of calling it "an earlier purchase".
       const mine = earlier.landed.find(b => issued.current.includes(b.signature));
       if (mine) {
         succeed(mine.signature, mine.slot);
@@ -360,27 +363,47 @@ export function PresaleBuyStatusScreen({
       const sign = () =>
         new Promise<SignedBuy>((resolve, reject) => {
           let registered = false;
-          const register = (s: {signature: string; lastValidBlockHeight: number; effectiveReferrerAddress: string | null; rawTransaction?: Uint8Array}) => {
-            if (registered) return;
-            const record: PresalePurchaseRecord = {
-              txHash: s.signature,
-              buyerAddress: publicKey, // non-null: checked before signing; it also keys the registry entry
-              paymentToken,
-              paymentAmount,
-              nocAmount: nocEstimate,
-              usdValue,
-              stage: displayStage,
-              referrerAddress: s.effectiveReferrerAddress ?? undefined,
-            };
-            // the registry first: if it cannot be written, the signer is stopped before its first broadcast
-            addOpenBuy({signature: s.signature, lastValidBlockHeight: s.lastValidBlockHeight, record});
+          type Signed = {signature: string; lastValidBlockHeight: number; effectiveReferrerAddress: string | null; rawTransaction?: Uint8Array};
+          const recordOf = (s: Signed): PresalePurchaseRecord => ({
+            txHash: s.signature,
+            buyerAddress: publicKey, // non-null: checked before signing; it also keys the registry entry
+            paymentToken,
+            paymentAmount,
+            nocAmount: nocEstimate,
+            usdValue,
+            stage: displayStage,
+            referrerAddress: s.effectiveReferrerAddress ?? undefined,
+          });
+          /** this screen watches `s` from now on (with or without its registry entry) */
+          const watch = (s: Signed, record: PresalePurchaseRecord) => {
             records.current.set(s.signature, record);
             issued.current.push(s.signature);
             registered = true;
             setIssuedAny(true);
             resolve({signature: s.signature, lastValidBlockHeight: s.lastValidBlockHeight, rawTransaction: s.rawTransaction ?? null});
           };
-          submitInFlight.current = true;
+          /** from onSigned: a throw here stops the signer before its first broadcast (nothing reached the network) */
+          const register = (s: Signed) => {
+            if (registered) return;
+            const record = recordOf(s);
+            // the registry first: if it cannot be written, the signer is stopped before its first broadcast
+            addOpenBuy({signature: s.signature, lastValidBlockHeight: s.lastValidBlockHeight, record});
+            watch(s, record);
+          };
+          /**
+           * After the signer returned or threw past signing: the buy may already be on the network, so a registry
+           * that cannot be written must not leave it unwatched (the screen would hang on "Preparing"). The screen
+           * still watches and records it from the record it kept.
+           */
+          const registerAfterBroadcast = (s: Signed) => {
+            if (registered) return;
+            try {
+              register(s);
+            } catch {
+              watch(s, recordOf(s));
+            }
+          };
+          setSignerRunning(true);
           const opts = {onSigned: register};
           const signing = isSol
             ? submitPresaleBuySol!(units, scheme, opts)
@@ -388,13 +411,13 @@ export function PresaleBuyStatusScreen({
           signing
             .then(
               accepted => {
-                register(accepted); // a signer that did not call onSigned
+                registerAfterBroadcast(accepted); // a signer that did not call onSigned
                 broadcast.state = 'accepted';
               },
               (e: unknown) => {
                 const maybe = maybeSentOf(e);
                 if (maybe !== null) {
-                  register({...maybe, effectiveReferrerAddress: referrerOf(e)});
+                  registerAfterBroadcast({...maybe, effectiveReferrerAddress: referrerOf(e)});
                   broadcast.state = 'maybe';
                 } else if (registered) {
                   // cannot happen with the real signer (after onSigned every error is maybe-sent) — be safe
@@ -405,7 +428,7 @@ export function PresaleBuyStatusScreen({
               },
             )
             .finally(() => {
-              submitInFlight.current = false;
+              setSignerRunning(false);
             });
         });
 
@@ -718,11 +741,13 @@ export function PresaleBuyStatusScreen({
             ) : null}
             {stage === 'failed' && !notRetryable ? (
               <Button
-                label="Retry"
+                label={signerRunning ? BUY_SENDING_CTA : 'Retry'}
                 variant="primary"
                 testID="presale-status-retry"
+                // no Retry may start while the signer still runs: disabled for the user, and guarded in the handler
+                disabled={signerRunning}
                 onPress={() => {
-                  if (submitInFlight.current) return;
+                  if (signerRunning) return;
                   setRetryCount(c => c + 1);
                 }}
               />

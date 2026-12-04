@@ -87,7 +87,10 @@ const jumpClock = (ms: number) => {
   const realNow = Date.now.bind(Date);
   nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + ms);
 };
-const tick = (ms: number) => act(async () => void (await new Promise(r => setTimeout(r, ms))));
+const tick = (ms: number) =>
+  act(async () => {
+    await new Promise(r => setTimeout(r, ms));
+  });
 
 interface Handlers {
   onDashboard: jest.Mock;
@@ -139,11 +142,11 @@ describe('C2 — the copy is true at every moment and nothing can hang the scree
     mockStatus.mockResolvedValue(NOT_FOUND);
     mockHeight.mockResolvedValue(0);
     const r = show();
-    await waitFor(() => expect(r.getByText('Preparing your order…')).toBeTruthy());
+    await waitFor(() => expect(r.getByText('Preparing your order…')).toBeTruthy(), {timeout: 5_000});
     expect(r.getByText('Nothing has been sent yet')).toBeTruthy();
     expect(listOpenBuys(BUYER)).toEqual([]);
     await act(async () => release());
-    await waitFor(() => expect(r.getByText('Sending your order…')).toBeTruthy());
+    await waitFor(() => expect(r.getByText('Sending your order…')).toBeTruthy(), {timeout: 5_000});
     expect(r.queryByText('Nothing has been sent yet')).toBeNull();
     expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
     r.unmount();
@@ -151,7 +154,7 @@ describe('C2 — the copy is true at every moment and nothing can hang the scree
     mockSubmitSol.mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
     usePresaleOpenBuyStore.setState({buys: [], recorded: []});
     const s = show();
-    await waitFor(() => expect(s.getByText('Order pending')).toBeTruthy());
+    await waitFor(() => expect(s.getByText('Order pending')).toBeTruthy(), {timeout: 5_000});
     s.unmount();
   });
 
@@ -515,6 +518,75 @@ describe('reviewer note (Task 2) — the settle result is a snapshot from before
   });
 });
 
+describe('task-3 review fixes', () => {
+  it('3r2 (review fix 2): Done on "Taking longer than usual", then the buy expires and is not found → "closed before it finished", no Retry, 1 signature, registry empty', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 10, null, 'accepted')).mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0); // still valid
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    expect(r.onDashboard).toHaveBeenCalledTimes(1);
+    mockHeight.mockResolvedValue(100); // past the margin; the history look-up says not found
+    await waitFor(() => expect(r.getByText(/closed before it finished/)).toBeTruthy(), {timeout: 15_000});
+    expect(r.queryByTestId('presale-status-retry')).toBeNull();
+    expect(r.queryByText(/Tap Retry/)).toBeNull();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    r.unmount();
+  }, 30_000);
+
+  it('3ab (review fix 3): the poll shows a confirmed error while the signer is still running → Retry is disabled ("Sending…") and starts nothing; once the signer ends it is enabled', async () => {
+    let finish: () => void = () => undefined;
+    mockSubmitSol
+      .mockImplementationOnce(async (...a: unknown[]) => {
+        const opts = a[a.length - 1] as {onSigned?: (s: object) => void};
+        opts.onSigned?.({signature: 'P1', lastValidBlockHeight: 1000, effectiveReferrerAddress: null, rawTransaction: RAW});
+        await new Promise<void>(res => (finish = res)); // still inside its broadcast tries
+        return sent('P1', 1000);
+      })
+      .mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    const retry = () => r.getByTestId('presale-status-retry');
+    expect(retry().props.accessibilityState?.disabled).toBe(true);
+    expect(r.getByText('Sending…')).toBeTruthy();
+    fireEvent.press(retry());
+    await tick(300);
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    await waitFor(() => expect(retry().props.accessibilityState?.disabled).toBe(false));
+    fireEvent.press(retry());
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
+    r.unmount();
+  });
+
+  it('3ac (review fix 5): a signer that never called onSigned returns, and the registry cannot be written → the buy is still watched and recorded; the screen does not hang on "Preparing"', async () => {
+    mockSubmitSol.mockImplementationOnce(async () => sent('P1', 1000));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const realSetState = usePresaleOpenBuyStore.setState;
+    const setSpy = jest.spyOn(usePresaleOpenBuyStore, 'setState').mockImplementationOnce(() => {
+      throw new Error('storage full');
+    });
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy(), {timeout: 5_000});
+    expect(setSpy).toHaveBeenCalled();
+    setSpy.mockRestore();
+    expect(usePresaleOpenBuyStore.setState).toBe(realSetState);
+    expect(r.queryByText('Nothing has been sent yet')).toBeNull();
+    mockStatus.mockResolvedValue(confirmed(19));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', buyerAddress: BUYER}));
+    r.unmount();
+  });
+});
+
 describe('copy and the in-flight flag', () => {
   it('3u: a Retry after an issued attempt says "Trying again…", never "Nothing has been sent yet"', async () => {
     mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted')).mockImplementationOnce(() => new Promise(() => undefined));
@@ -593,12 +665,19 @@ describe('re-review r2 — one POST per signature; an error is final only once c
     r.unmount();
   }, 30_000);
 
-  it('3x (R6): an error seen only at "processed" is not final — still pending, still in the registry, no Retry; confirmed with the error → "Purchase failed" + Retry, the entry gone', async () => {
+  it('3x (R6): "processed" is not final either way — without an error it is no success (nothing recorded), with one no failure; confirmed with the error → "Purchase failed" + Retry, the entry gone', async () => {
     mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
-    mockStatus.mockResolvedValue({value: {confirmationStatus: 'processed', slot: 9, err: {InstructionError: [0, 'Custom']}}});
+    // review fix 1: processed and NO error — a fork that may be abandoned, not "Purchase complete"
+    mockStatus.mockResolvedValue({value: {confirmationStatus: 'processed', slot: 9, err: null}});
     mockHeight.mockResolvedValue(0);
     const r = show();
     await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    await tick(1_500); // three polls
+    expect(r.getByText('Order pending')).toBeTruthy();
+    expect(r.queryByText('Purchase complete')).toBeNull();
+    expect(mockRecord).not.toHaveBeenCalled();
+    expect(listOpenBuys(BUYER).map(b => b.signature)).toEqual(['P1']);
+    mockStatus.mockResolvedValue({value: {confirmationStatus: 'processed', slot: 9, err: {InstructionError: [0, 'Custom']}}});
     await tick(1_500); // three polls
     expect(r.getByText('Order pending')).toBeTruthy();
     expect(r.queryByTestId('presale-status-retry')).toBeNull();
