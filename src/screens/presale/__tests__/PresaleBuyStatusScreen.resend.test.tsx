@@ -565,6 +565,35 @@ describe('task-3 review fixes', () => {
     r.unmount();
   });
 
+  it('3ad (re-review R1): a second Retry tap handled before the "submitting" commit (the handler still sees the old render) starts no second signer', async () => {
+    let secondTap: () => void = () => undefined;
+    mockSubmitSol
+      .mockRejectedValueOnce(new Error('rpc down')) // before signing: nothing issued, the registry empty
+      .mockImplementationOnce(async (...a: unknown[]) => {
+        secondTap(); // the still-rendered Retry, tapped again at signer start
+        // the keychain and the pre-sign reads take time: no onSigned (no registry entry) for a while yet
+        await new Promise(res => setTimeout(res, 200));
+        return signs('P2', 1000, null, 'never')(...a);
+      })
+      .mockImplementation(signs('P3', 1000, null, 'never'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    const staleRetry = r.getByTestId('presale-status-retry');
+    // the handler of THIS render — what a tap queued before the next commit runs (closure: signerRunning false)
+    let node: typeof staleRetry | null = staleRetry;
+    while (node && typeof node.props.onPress !== 'function') node = node.parent;
+    const staleHandler = node?.props.onPress as () => void;
+    expect(typeof staleHandler).toBe('function');
+    secondTap = () => act(() => staleHandler());
+    fireEvent.press(staleRetry);
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
+    await tick(600);
+    expect(mockSubmitSol).toHaveBeenCalledTimes(2); // the first attempt + ONE Retry signer
+    r.unmount();
+  });
+
   it('3ac (review fix 5): a signer that never called onSigned returns, and the registry cannot be written → the buy is still watched and recorded; the screen does not hang on "Preparing"', async () => {
     mockSubmitSol.mockImplementationOnce(async () => sent('P1', 1000));
     mockStatus.mockResolvedValue(NOT_FOUND);

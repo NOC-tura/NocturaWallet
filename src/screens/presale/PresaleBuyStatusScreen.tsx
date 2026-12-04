@@ -213,6 +213,12 @@ export function PresaleBuyStatusScreen({
    * confirmed error). Retry is disabled meanwhile — a new run must not race the one still signing/sending.
    */
   const [signerRunning, setSignerRunning] = useState(false);
+  /**
+   * THE guard (re-review R1): set synchronously when the signer starts, so a Retry tap handled before the next
+   * commit — while the handler still sees `signerRunning === false` — is refused. `signerRunning` is only the
+   * rendered side of it (disabled + "Sending…"); both are set and cleared together.
+   */
+  const submitInFlight = useRef(false);
 
   const publicKey = useWalletStore(s => s.publicKey);
   const queryClient = useQueryClient();
@@ -403,6 +409,7 @@ export function PresaleBuyStatusScreen({
               watch(s, recordOf(s));
             }
           };
+          submitInFlight.current = true;
           setSignerRunning(true);
           const opts = {onSigned: register};
           const signing = isSol
@@ -428,6 +435,7 @@ export function PresaleBuyStatusScreen({
               },
             )
             .finally(() => {
+              submitInFlight.current = false;
               setSignerRunning(false);
             });
         });
@@ -747,7 +755,7 @@ export function PresaleBuyStatusScreen({
                 // no Retry may start while the signer still runs: disabled for the user, and guarded in the handler
                 disabled={signerRunning}
                 onPress={() => {
-                  if (signerRunning) return;
+                  if (submitInFlight.current) return;
                   setRetryCount(c => c + 1);
                 }}
               />
