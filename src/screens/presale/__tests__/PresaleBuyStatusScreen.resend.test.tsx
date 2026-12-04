@@ -87,6 +87,7 @@ const jumpClock = (ms: number) => {
   const realNow = Date.now.bind(Date);
   nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + ms);
 };
+const pressBack = () => backHandlers[backHandlers.length - 1]?.();
 const tick = (ms: number) =>
   act(async () => {
     await new Promise(r => setTimeout(r, ms));
@@ -96,10 +97,10 @@ interface Handlers {
   onDashboard: jest.Mock;
   onClose: jest.Mock;
 }
-const screen = (h: Handlers, paymentToken: 'SOL' | 'USDC' = 'SOL') => (
+const screen = (h: Handlers, paymentToken: 'SOL' | 'USDC' = 'SOL', isFocused = true) => (
   <QueryClientProvider client={new QueryClient()}>
     <SafeAreaProvider initialMetrics={{insets: {top: 0, bottom: 0, left: 0, right: 0}, frame: {x: 0, y: 0, width: 0, height: 0}}}>
-      <PresaleBuyStatusScreen paymentToken={paymentToken} amountBaseUnits="1000000000" onDashboard={h.onDashboard} onClose={h.onClose} />
+      <PresaleBuyStatusScreen paymentToken={paymentToken} amountBaseUnits="1000000000" onDashboard={h.onDashboard} onClose={h.onClose} isFocused={isFocused} />
     </SafeAreaProvider>
   </QueryClientProvider>
 );
@@ -716,5 +717,171 @@ describe('re-review r2 — one POST per signature; an error is final only once c
     expect(r.getByTestId('presale-status-retry')).toBeTruthy();
     expect(listOpenBuys(BUYER)).toEqual([]);
     r.unmount();
+  });
+});
+
+describe('Back — a buy in flight cannot be dropped; otherwise Back is Done', () => {
+  it('4a: Back while preparing, sending and pending is refused (an alert, no navigation)', async () => {
+    let release: () => void = () => undefined;
+    let accept: (v: unknown) => void = () => undefined;
+    mockSubmitSol.mockImplementationOnce(async (...a: unknown[]) => {
+      await new Promise<void>(res => (release = res));
+      const opts = a[a.length - 1] as {onSigned?: (s: object) => void};
+      opts.onSigned?.({signature: 'P1', lastValidBlockHeight: 1000, effectiveReferrerAddress: null, rawTransaction: RAW});
+      return new Promise(res => (accept = res));
+    });
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Preparing your order…')).toBeTruthy());
+    expect(pressBack()).toBe(true);
+    await act(async () => release());
+    await waitFor(() => expect(r.getByText('Sending your order…')).toBeTruthy());
+    expect(pressBack()).toBe(true);
+    await act(async () => accept(sent('P1', 1000)));
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    expect(pressBack()).toBe(true);
+    expect(alertSpy).toHaveBeenCalledTimes(3);
+    expect(alertSpy).toHaveBeenLastCalledWith('Purchase in progress', expect.stringMatching(/made twice/));
+    expect(r.onDashboard).not.toHaveBeenCalled();
+    expect(r.onClose).not.toHaveBeenCalled();
+    r.unmount();
+  });
+
+  it('4b: Back while "May have been sent — checking" is refused too', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'maybe'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(pressBack()).toBe(true);
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+    expect(r.onDashboard).not.toHaveBeenCalled();
+    r.unmount();
+  });
+
+  it('4c: Back on "Taking longer than usual" leaves and KEEPS the screen (onDashboard); Back on success and on a plain failure CLOSES it (onClose)', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    expect(pressBack()).toBe(true);
+    expect(r.onDashboard).toHaveBeenCalledTimes(1);
+    expect(r.onClose).not.toHaveBeenCalled();
+    mockStatus.mockResolvedValue(confirmed(2));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy(), {timeout: 15_000});
+    expect(pressBack()).toBe(true);
+    expect(r.onClose).toHaveBeenCalledTimes(1);
+    r.unmount();
+    nowSpy?.mockRestore();
+    nowSpy = null;
+
+    mockSubmitSol.mockRejectedValueOnce(new Error('rpc down'));
+    const f = show();
+    await waitFor(() => expect(f.getByText('Purchase failed')).toBeTruthy());
+    expect(pressBack()).toBe(true);
+    expect(f.onClose).toHaveBeenCalledTimes(1);
+    expect(f.onDashboard).not.toHaveBeenCalled();
+    expect(alertSpy).not.toHaveBeenCalled();
+    f.unmount();
+  }, 40_000);
+
+  it('4d (Review Focus 6): a status screen that is not focused does not handle Back at all', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const h: Handlers = {onDashboard: jest.fn(), onClose: jest.fn()};
+    const r = render(screen(h, 'SOL', true));
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    expect(backHandlers.length).toBe(1);
+    r.rerender(screen(h, 'SOL', false));
+    await waitFor(() => expect(backHandlers.length).toBe(0));
+    expect(pressBack()).toBeUndefined();
+    expect(alertSpy).not.toHaveBeenCalled();
+    r.unmount();
+  });
+
+  it('4l (ruling: `left` resets on focus): a left screen that is "checking" underneath is not in flight for the Home tab; when the user comes BACK to it, Back and the Home tab agree again — both refused', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'maybe'));
+    mockStatus.mockImplementation(rpcDown);
+    mockHeight.mockImplementation(rpcDown);
+    const h: Handlers = {onDashboard: jest.fn(), onClose: jest.fn()};
+    const r = render(screen(h, 'SOL', true));
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    jumpClock(121_000);
+    await waitFor(() => expect(r.getByText("Can't reach the network")).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('presale-status-done'));
+    r.rerender(screen(h, 'SOL', false)); // the dashboard is above it
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy(), {timeout: 15_000});
+    expect(presaleBuyInFlight()).toBe(false); // left: the Home tab pops
+    expect(pressBack()).toBeUndefined(); // not focused: no Back handling
+    r.rerender(screen(h, 'SOL', true)); // Back on the dashboard returned to it
+    await waitFor(() => expect(presaleBuyInFlight()).toBe(true)); // the Home tab is refused again…
+    expect(pressBack()).toBe(true); // …and so is Back
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+    expect(h.onDashboard).toHaveBeenCalledTimes(1);
+    r.unmount();
+  }, 40_000);
+});
+
+describe('task-4 review concern — the lock holds from the moment the signer starts', () => {
+  it('4m: a Retry signer that starts before the "submitting" commit (the old "failed" render still on screen) — the Home-tab flag is already set, Back and the stale Done are refused; the lock ends with onSigned and with a pre-sign failure', async () => {
+    const atStart: {flag: boolean | null; back: unknown} = {flag: null, back: null};
+    let staleDone: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    mockSubmitSol
+      .mockRejectedValueOnce(new Error('rpc down')) // before signing: nothing issued, the registry empty
+      .mockImplementationOnce(async (...a: unknown[]) => {
+        atStart.flag = presaleBuyInFlight();
+        atStart.back = pressBack();
+        staleDone(); // the still-rendered Done, tapped at signer start
+        await new Promise<void>(res => (release = res)); // the keychain and the pre-sign reads: no onSigned yet
+        return signs('P2', 1000, null, 'never')(...a);
+      });
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    expect(presaleBuyInFlight()).toBe(false); // a pre-sign failure holds no lock
+    const handlerOf = (testID: string) => {
+      let node: ReturnType<typeof r.getByTestId> | null = r.getByTestId(testID);
+      while (node && typeof node.props.onPress !== 'function') node = node.parent;
+      return node?.props.onPress as () => void;
+    };
+    staleDone = handlerOf('presale-status-done');
+    const retryTap = handlerOf('presale-status-retry');
+    expect(typeof staleDone).toBe('function');
+    // The tap as the device runs it — NOT inside act(): the Retry commit and the run effect go through the
+    // scheduler, and the "submitting" render lands in a later task. settleOpenBuys of an empty registry
+    // resolves in microtasks, so the signer starts while "Purchase failed" is still what is committed (as 3ad).
+    retryTap();
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(2));
+    expect(atStart.flag).toBe(true);
+    expect(atStart.back).toBe(true);
+    expect(alertSpy).toHaveBeenCalledTimes(2);
+    expect(alertSpy).toHaveBeenLastCalledWith('Purchase in progress', expect.stringMatching(/made twice/));
+    expect(r.onClose).not.toHaveBeenCalled();
+    expect(r.onDashboard).not.toHaveBeenCalled();
+    await act(async () => release());
+    await waitFor(() => expect(r.getByText('Sending your order…')).toBeTruthy());
+    // signed and in the registry: from here the stage alone decides — slow is not in flight
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    expect(presaleBuyInFlight()).toBe(false);
+    r.unmount();
+  }, 20_000);
+
+  it('4n: the screen unmounts while its signer has not signed yet → the lock goes with it (the Home tab is not refused for a screen that is gone)', async () => {
+    mockSubmitSol.mockImplementationOnce(() => new Promise(() => undefined));
+    const r = show();
+    await waitFor(() => expect(mockSubmitSol).toHaveBeenCalledTimes(1));
+    expect(presaleBuyInFlight()).toBe(true);
+    r.unmount();
+    expect(presaleBuyInFlight()).toBe(false);
   });
 });

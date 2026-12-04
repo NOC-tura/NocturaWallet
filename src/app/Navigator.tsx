@@ -2,7 +2,7 @@ import React from 'react';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
 import {useSelectedAccount} from '../hooks/useSelectedAccount';
-import {useNavigation, useRoute} from '@react-navigation/native';
+import {useIsFocused, useNavigation, useRoute} from '@react-navigation/native';
 import type {RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp, NativeStackScreenProps} from '@react-navigation/native-stack';
 import {DashboardScreen} from '../screens/dashboard/DashboardScreen';
@@ -75,6 +75,8 @@ import {selectContact, cancelContactSelection} from '../modules/session/pendingC
 import {ShieldUnshieldScreen} from '../screens/shielded/ShieldUnshieldScreen';
 import {SwapScreen} from '../screens/transparent/SwapScreen';
 import {Alert} from 'react-native';
+import {presaleBuyInFlight} from '../modules/presale/openBuys';
+import {BUY_BACK_BLOCKED_TITLE, BUY_BACK_BLOCKED_BODY} from '../copy/presaleBuy';
 import Config from 'react-native-config';
 
 // Wrapper components that wire screens to navigation
@@ -471,12 +473,17 @@ function PresaleBuyConfirmNav() {
 function PresaleBuyStatusNav() {
   const navigation = useNavigation<NativeStackNavigationProp<DashboardStackParamList>>();
   const route = useRoute<RouteProp<DashboardStackParamList, 'PresaleBuyStatus'>>();
+  const isFocused = useIsFocused();
   const {paymentToken, amountBaseUnits} = route.params;
   return (
     <PresaleBuyStatusScreen
       paymentToken={paymentToken}
       amountBaseUnits={amountBaseUnits}
+      isFocused={isFocused}
+      // Where a buy may still land, Done pushes the dashboard and leaves this screen mounted: it keeps
+      // watching and recording, and its own signingStopped ref — not the navigator — keeps it from signing.
       onDashboard={() => navigation.navigate('Dashboard')}
+      // After a final result, Done removes Presale → Confirm → Status.
       onClose={() => navigation.popTo('Dashboard')}
       // TransactionDetail is not in DashboardStackParamList; the screen falls
       // back to Linking.openURL(explorerUrl) when onViewDetails is undefined.
@@ -727,7 +734,7 @@ function DashboardStack() {
         <>
           <DashboardNav.Screen name="Presale" component={PresaleScreenDashboard} />
           <DashboardNav.Screen name="PresaleBuyConfirm" component={PresaleBuyConfirmNav} />
-          <DashboardNav.Screen name="PresaleBuyStatus" component={PresaleBuyStatusNav} />
+          <DashboardNav.Screen name="PresaleBuyStatus" component={PresaleBuyStatusNav} options={{gestureEnabled: false}} />
           <DashboardNav.Screen name="Staking" component={StakingScreenNav} />
           <DashboardNav.Screen name="GeoBlocked" component={GeoBlockedNav} />
         </>
@@ -809,6 +816,21 @@ function MainTabs() {
       <Tabs.Screen
         name="HomeTab"
         component={DashboardStack}
+        // A tap on the already-focused Home tab makes the stack popToTop (native-stack does it in the next
+        // frame unless the event was prevented). While a presale buy is being prepared, sent or checked on a
+        // status screen the user is still on, that would unmount the watcher mid-buy — refused, with the same
+        // alert as Back (ruling O4: only while in flight). In any other state the tab pops; the open-buy
+        // registry gates the next buy, and a buy that lands later is recorded at the next settle (cold start
+        // or the next buy attempt).
+        listeners={({navigation}) => ({
+          tabPress: e => {
+            if (!presaleBuyInFlight() || !navigation.isFocused()) {
+              return;
+            }
+            e.preventDefault();
+            Alert.alert(BUY_BACK_BLOCKED_TITLE, BUY_BACK_BLOCKED_BODY);
+          },
+        })}
         options={{
           title: 'Home',
           tabBarIcon: ({color}) => <Home size={22} color={color} strokeWidth={1.75} />,

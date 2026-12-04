@@ -5,6 +5,8 @@ import {
   ActivityIndicator,
   Linking,
   ScrollView,
+  BackHandler,
+  Alert,
 } from 'react-native';
 import {SafeAreaView} from 'react-native-safe-area-context';
 import Clipboard from '@react-native-clipboard/clipboard';
@@ -60,6 +62,8 @@ import {
   BUY_EARLIER_ARRIVED,
   BUY_SOLSCAN_LINK,
   BUY_EARLIER_SOLSCAN_LINK,
+  BUY_BACK_BLOCKED_TITLE,
+  BUY_BACK_BLOCKED_BODY,
 } from '../../copy/presaleBuy';
 import {
   estimateNocForSol,
@@ -139,6 +143,11 @@ export interface PresaleBuyStatusScreenProps {
   /** leave after a final result: the navigator removes Presale → Confirm → Status */
   onClose: () => void;
   onViewDetails?: (signature: string) => void;
+  /**
+   * Whether this screen is the one on top. Done can leave it mounted under a new dashboard, so its Back
+   * handling must exist only while it is focused. Default true (a screen rendered on its own).
+   */
+  isFocused?: boolean;
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
@@ -189,6 +198,7 @@ export function PresaleBuyStatusScreen({
   onDashboard,
   onClose,
   onViewDetails,
+  isFocused = true,
 }: PresaleBuyStatusScreenProps) {
   const [stage, setStage] = useState<Stage>('submitting');
   const [signature, setSignature] = useState<string | null>(null);
@@ -256,6 +266,20 @@ export function PresaleBuyStatusScreen({
   const signingStopped = useRef(false);
   /** this screen's key in the "a buy is in flight" flag the navigator's Home tab reads */
   const watchOwner = useRef({}).current;
+  /**
+   * The lock between the registry gate and onSigned (task-4 review): a signer that has started but whose buy is
+   * not in the registry yet. The stage cannot be that lock — on a Retry the signer starts in the same task as
+   * the gate, before the "submitting" render is committed, while the screen still shows "Purchase failed" with
+   * Done, and the stage-driven flag is still false. Set synchronously with the signer; cleared when the buy is
+   * watched (it is in the registry, or the signer has returned) or the signer ends. While it is set, the Home tab
+   * (a second key in the same flag), Back and Done are all refused.
+   */
+  const signerUnregistered = useRef(false);
+  const signerOwner = useRef({}).current;
+  const lockSigner = (locked: boolean) => {
+    signerUnregistered.current = locked;
+    setPresaleBuyInFlight(signerOwner, locked);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -385,6 +409,7 @@ export function PresaleBuyStatusScreen({
             records.current.set(s.signature, record);
             issued.current.push(s.signature);
             registered = true;
+            lockSigner(false); // watched from here: the stage (in flight) and the registry take over
             setIssuedAny(true);
             resolve({signature: s.signature, lastValidBlockHeight: s.lastValidBlockHeight, rawTransaction: s.rawTransaction ?? null});
           };
@@ -410,6 +435,7 @@ export function PresaleBuyStatusScreen({
             }
           };
           submitInFlight.current = true;
+          lockSigner(true);
           setSignerRunning(true);
           const opts = {onSigned: register};
           const signing = isSol
@@ -436,6 +462,7 @@ export function PresaleBuyStatusScreen({
             )
             .finally(() => {
               submitInFlight.current = false;
+              lockSigner(false);
               setSignerRunning(false);
             });
         });
@@ -561,7 +588,13 @@ export function PresaleBuyStatusScreen({
   useEffect(() => {
     setPresaleBuyInFlight(watchOwner, inFlight && !left);
   }, [watchOwner, inFlight, left]);
-  useEffect(() => () => setPresaleBuyInFlight(watchOwner, false), [watchOwner]);
+  useEffect(
+    () => () => {
+      setPresaleBuyInFlight(watchOwner, false);
+      setPresaleBuyInFlight(signerOwner, false);
+    },
+    [watchOwner, signerOwner],
+  );
 
   /** leave, keep watching (D7): the screen stays mounted and never signs again */
   const leave = () => {
@@ -574,7 +607,18 @@ export function PresaleBuyStatusScreen({
     signingStopped.current = true;
     onClose();
   };
-  const done = mayLand ? leave : close;
+  /** Done and Back. Refused while a started signer's buy is not watched yet (a tap the old render still takes). */
+  const done = () => {
+    if (signerUnregistered.current) {
+      Alert.alert(BUY_BACK_BLOCKED_TITLE, BUY_BACK_BLOCKED_BODY);
+      return;
+    }
+    if (mayLand) {
+      leave();
+    } else {
+      close();
+    }
+  };
   const openSolscan = () => {
     if (signature) {
       Linking.openURL(getExplorerUrl(signature)).catch(() => {});
@@ -587,6 +631,34 @@ export function PresaleBuyStatusScreen({
   const notice = stage === 'failed' && failedTitle !== null;
   /** …and of those, the two that are about ANOTHER purchase: this order's figures and hash are not shown */
   const earlierNotice = stage === 'failed' && earlierSignature !== null;
+
+  // Ruling 2026-12-04: `left` is about a screen the user is NOT on. When this screen is focused again (Back on
+  // the dashboard that Done pushed), it is the screen on top once more: Back and the Home tab must agree, so
+  // both are refused while its buy is in flight. It still never signs again (signingStopped stays set).
+  useEffect(() => {
+    if (isFocused) {
+      setLeft(false);
+    }
+  }, [isFocused]);
+
+  // Hardware / predictive Back. While the buy is prepared, sent or checked, leaving would drop the watch —
+  // refused. In every other state Back is Done (D7): while the loop still watches a buy that may land the
+  // screen is kept and stops signing; otherwise it is closed. The confirm screen below is never returned to. The iOS swipe
+  // is off for this route (Navigator: gestureEnabled false); the screen draws no header back.
+  useEffect(() => {
+    if (!isFocused) {
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (inFlight) {
+        Alert.alert(BUY_BACK_BLOCKED_TITLE, BUY_BACK_BLOCKED_BODY);
+      } else {
+        done();
+      }
+      return true;
+    });
+    return () => sub.remove();
+  }, [isFocused, inFlight, mayLand, onDashboard, onClose]); // eslint-disable-line react-hooks/exhaustive-deps -- done() only wraps onDashboard / onClose and reads mayLand
 
   // ── Derived display values ─────────────────────────────────────────────────
   const truncatedSig =
