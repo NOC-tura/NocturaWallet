@@ -78,6 +78,7 @@ it('5a (Review Focus 5): an earlier buy may still land → no biometric prompt, 
   await waitFor(() => expect(r.getByTestId('presale-confirm-earlier')).toBeTruthy());
   expect(r.getByText('An earlier purchase is still being checked')).toBeTruthy();
   expect(r.getByTestId('presale-confirm-earlier-solscan')).toBeTruthy();
+  expect(r.getByText('View the earlier purchase on Solscan →')).toBeTruthy();
   expect(mockAuth).not.toHaveBeenCalled();
   expect(mockNavigate).not.toHaveBeenCalled();
   expect(r.onAuthorized).not.toHaveBeenCalled();
@@ -112,17 +113,23 @@ it('5c (control): no open buy → the chain is not asked and the buy is authoris
 it('5i: a signer has started and not registered its buy yet (marker pending) → nothing authorised, the reason is shown, no Solscan link; released → authorises', async () => {
   const release = beginUnregisteredSign();
   try {
+    addOpenBuy(openBuy('OLD', 1000)); // an open buy too: only the SYNCHRONOUS marker read can refuse without asking the chain
+    mockStatus.mockResolvedValue({value: null});
+    mockHeight.mockResolvedValue(0);
     const r = show();
     await ready(r);
     fireEvent.press(r.getByTestId('presale-confirm-buy'));
     await waitFor(() => expect(r.getByTestId('presale-confirm-earlier')).toBeTruthy());
     expect(r.getByText('An earlier purchase is still being checked')).toBeTruthy();
     expect(r.queryByTestId('presale-confirm-earlier-solscan')).toBeNull();
+    expect(mockStatus).not.toHaveBeenCalled();
+    expect(mockHeight).not.toHaveBeenCalled();
     expect(mockAuth).not.toHaveBeenCalled();
     expect(mockNavigate).not.toHaveBeenCalled();
     expect(r.onAuthorized).not.toHaveBeenCalled();
     await waitFor(() => expect(r.getByTestId('presale-confirm-buy').props.accessibilityState?.disabled).not.toBe(true));
     release();
+    usePresaleOpenBuyStore.setState({buys: [], recorded: []});
     await new Promise(res => setTimeout(res, 550));
     fireEvent.press(r.getByTestId('presale-confirm-buy'));
     await waitFor(() => expect(r.onAuthorized).toHaveBeenCalledTimes(1));
@@ -149,4 +156,36 @@ it('5j: a signer starts while the chain is being asked (the earlier buy is dropp
   } finally {
     release();
   }
+});
+
+it('5k: a buy is registered during the settle await (no marker) → the registry is read again after it: refused, with a link to that buy', async () => {
+  addOpenBuy(openBuy('DEAD', 0));
+  mockStatus.mockResolvedValue({value: null});
+  let releaseHeight: (h: number) => void = () => undefined;
+  mockHeight.mockReturnValue(new Promise<number>(res => { releaseHeight = res; }));
+  const r = show();
+  await ready(r);
+  fireEvent.press(r.getByTestId('presale-confirm-buy'));
+  addOpenBuy(openBuy('NEW', 10_000_000_000)); // another signer registers its buy during our await; it holds no marker any more
+  releaseHeight(10_000_000);
+  await waitFor(() => expect(r.getByTestId('presale-confirm-earlier')).toBeTruthy());
+  expect(r.getByText('An earlier purchase is still being checked')).toBeTruthy();
+  expect(r.getByText('View the earlier purchase on Solscan →')).toBeTruthy();
+  expect(mockAuth).not.toHaveBeenCalled();
+  expect(mockNavigate).not.toHaveBeenCalled();
+  expect(r.onAuthorized).not.toHaveBeenCalled();
+});
+
+it('5l: two earlier buys, one has landed and one is still open → the notice says "still being checked", not "arrived"', async () => {
+  addOpenBuy(openBuy('LANDED', 1000));
+  addOpenBuy(openBuy('OPEN', 1000));
+  mockStatus.mockImplementation(async (sig: string) => (sig === 'LANDED' ? {value: {confirmationStatus: 'confirmed', slot: 3}} : {value: null}));
+  mockHeight.mockResolvedValue(0);
+  const r = show();
+  await ready(r);
+  fireEvent.press(r.getByTestId('presale-confirm-buy'));
+  await waitFor(() => expect(r.getByTestId('presale-confirm-earlier')).toBeTruthy());
+  expect(r.getByText('An earlier purchase is still being checked')).toBeTruthy();
+  expect(r.queryByText('An earlier purchase has arrived')).toBeNull();
+  expect(r.onAuthorized).not.toHaveBeenCalled();
 });

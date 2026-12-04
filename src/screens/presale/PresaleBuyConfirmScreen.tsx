@@ -32,7 +32,7 @@ import {
   BUY_EARLIER_OPEN,
   BUY_EARLIER_ARRIVED_TITLE,
   BUY_EARLIER_ARRIVED,
-  BUY_SOLSCAN_LINK,
+  BUY_EARLIER_SOLSCAN_LINK,
 } from '../../copy/presaleBuy';
 import {PRESALE_STAGE_PRICES} from '../../constants/presale';
 import type {RootStackParamList} from '../../types/navigation';
@@ -229,6 +229,7 @@ export function PresaleBuyConfirmScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [retryCount]);
 
+  const earlierSignature = earlier?.signature ?? null;
   const isSimulating = simState === 'simulating';
   const isReady = typeof simState === 'object' && simState.kind === 'ready';
   const isFailed = typeof simState === 'object' && simState.kind === 'failed';
@@ -252,11 +253,13 @@ export function PresaleBuyConfirmScreen({
     const settled = publicKey
       ? await settleOpenBuys(publicKey)
       : {landed: [], open: []};
+    // a buy registered during the await is in neither the settle result nor the marker: re-read the registry
+    const registered = publicKey != null ? listOpenBuys(publicKey) : [];
     if (
       settled.open.length > 0 ||
       settled.landed.length > 0 ||
       unregisteredSignPending() ||
-      (publicKey != null && listOpenBuys(publicKey).length > 0)
+      registered.length > 0
     ) {
       setEarlier(
         settled.landed.length > 0 && settled.open.length === 0
@@ -264,7 +267,9 @@ export function PresaleBuyConfirmScreen({
           : {
               kind: 'open',
               signature:
-                settled.open.length > 0 ? settled.open[0].signature : null,
+                settled.open.length > 0
+                  ? settled.open[0].signature
+                  : registered[0]?.signature ?? null,
             },
       );
       setAuthorizing(false);
@@ -425,16 +430,16 @@ export function PresaleBuyConfirmScreen({
             <Text variant="caption" className="text-fg-secondary text-center">
               {earlier.kind === 'open' ? BUY_EARLIER_OPEN : BUY_EARLIER_ARRIVED}
             </Text>
-            {earlier.signature != null ? (
+            {earlierSignature != null ? (
               <Pressable
                 testID="presale-confirm-earlier-solscan"
                 onPress={() => {
-                  Linking.openURL(
-                    getExplorerUrl(earlier.signature as string),
-                  ).catch(() => {});
+                  Linking.openURL(getExplorerUrl(earlierSignature)).catch(
+                    () => {},
+                  );
                 }}>
                 <Text className="text-accent-transparent text-center">
-                  {BUY_SOLSCAN_LINK}
+                  {BUY_EARLIER_SOLSCAN_LINK}
                 </Text>
               </Pressable>
             ) : null}

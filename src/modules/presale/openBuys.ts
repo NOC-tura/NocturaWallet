@@ -161,7 +161,7 @@ export function presaleBuyInFlight(): boolean {
  * Every gate that would allow a new signature refuses while it is pending, exactly as over an open buy: both the
  * confirm screen's and the status screen's pre-sign gate read it.
  * keychainManager.retrieveSeed() — the biometric prompt — has no timeout, so the marker stays pending for as long
- * as the prompt is open, plus at most about 48 s of reads. That is deliberate: a timeout there would be wrong,
+ * as the prompt is open, plus at most about 48 s of reads (signAndBroadcast in presaleBuyModule.ts: four bounded pre-sign reads — referrer, priority fee, treasury, blockhash — of PRE_SIGN_READ_TIMEOUT_MS = 12 s each). That is deliberate: a timeout there would be wrong,
  * because the signer could still sign after it. It fails in the safe direction: if the call never returns, every
  * buy is refused until the app restarts.
  * Not per buyer: a signer that has not signed yet has no record — the cautious choice is to gate every wallet.
