@@ -78,15 +78,16 @@ export function usePresaleSync(): {isPaused: boolean} {
     if (!presale || address == null || listOpenBuys(address).length === 0) {
       return;
     }
-    let cancelled = false;
     void settleOpenBuys(address).then(settled => {
-      if (!cancelled && settled.landed.length > 0) {
-        queryClient.invalidateQueries({queryKey: ['presaleAllocation']}).catch(() => undefined);
+      if (settled.landed.length > 0) {
+        // a first read still in flight would swallow the invalidation (TanStack joins it and the success
+        // clears isInvalidated): cancel it, then read again
+        queryClient
+          .cancelQueries({queryKey: ['presaleAllocation']})
+          .then(() => queryClient.invalidateQueries({queryKey: ['presaleAllocation']}))
+          .catch(() => undefined);
       }
     });
-    return () => {
-      cancelled = true;
-    };
   }, [presale, address, queryClient]);
 
   useEffect(() => {

@@ -8,7 +8,7 @@ import {QueryClient, QueryClientProvider} from '@tanstack/react-query';
 
 const mockStats = jest.fn(async () => ({displayStage: 1, pricePerNocUsd: 0.01, soldInStageBase: '0', stageCapacityBase: '1', isPaused: false}));
 const mockAlloc = jest.fn(async () => ({tokensPurchasedBase: '0', referralBonusBase: '0'}));
-const mockOnChain = jest.fn(async () => ({exists: false}));
+const mockOnChain = jest.fn(async (): Promise<{exists: boolean; totalTokensBase?: string}> => ({exists: false}));
 const mockTge = jest.fn(async () => 0);
 jest.mock('../../modules/presale/presaleModule', () => ({
   fetchPresaleStats: () => mockStats(),
@@ -84,6 +84,8 @@ describe('presale-buy-resend (ruling O5): open buys are settled once when the da
     // persistent implementations are used below — put the "nothing open" defaults back
     mockListOpen.mockImplementation(() => []);
     mockSettle.mockImplementation(async () => ({landed: [], open: []}));
+    mockOnChain.mockReset();
+    mockOnChain.mockImplementation(async () => ({exists: false}));
   });
 
   it('5d (Review Focus 3): this wallet has an open buy that STAYS open → exactly ONE settle for this wallet, however often the hook re-renders', async () => {
@@ -103,22 +105,38 @@ describe('presale-buy-resend (ruling O5): open buys are settled once when the da
     r.rerender(view(qc));
     await new Promise(res => setTimeout(res, 50));
     expect(mockSettle).toHaveBeenCalledTimes(1); // once per mount — a settle on every render would be 2+
+    expect(mockOnChain).toHaveBeenCalledTimes(1); // nothing landed → the allocation is not read again
     r.unmount();
   });
 
   it('5h: the settle finds that the buy landed → the allocation is read again', async () => {
     mockPresale = true;
     mockListOpen.mockImplementation(() => [{signature: 'A'}]);
-    // the settle answers only after the first allocation read has finished: an invalidation that arrives while
-    // the first read is still in flight is (rightly) joined to it by TanStack Query and would prove nothing
-    mockSettle.mockImplementation(async () => {
-      await new Promise(res => setTimeout(res, 100));
-      return {landed: [{signature: 'A'}], open: []};
-    });
+    mockSettle.mockImplementation(async () => ({landed: [{signature: 'A'}], open: []}));
     const qc = new QueryClient({defaultOptions: {queries: {retry: false}}});
     const r = render(view(qc));
     await waitFor(() => expect(mockSettle).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockOnChain.mock.calls.length).toBeGreaterThanOrEqual(2));
+    r.unmount();
+  });
+
+  it('5i: the buy is found landed while the FIRST allocation read is still in flight → that read is discarded and the allocation is read again', async () => {
+    mockPresale = true;
+    mockListOpen.mockImplementation(() => [{signature: 'A'}]);
+    mockSettle.mockImplementation(async () => ({landed: [{signature: 'A'}], open: []})); // instant
+    mockOnChain
+      .mockImplementationOnce(async () => {
+        await new Promise(res => setTimeout(res, 80)); // answered from before the buy, arrives late
+        return {exists: true, totalTokensBase: '100'};
+      })
+      .mockImplementation(async () => ({exists: true, totalTokensBase: '600'}));
+    const qc = new QueryClient({defaultOptions: {queries: {retry: false}}});
+    const r = render(view(qc));
+    await waitFor(() =>
+      expect(qc.getQueryData(['presaleAllocation', ADDRESS])).toEqual({tokensPurchasedBase: '600', referralBonusBase: '0'}),
+    );
+    await new Promise(res => setTimeout(res, 120)); // the late first answer must not overwrite it
+    expect(qc.getQueryData(['presaleAllocation', ADDRESS])).toEqual({tokensPurchasedBase: '600', referralBonusBase: '0'});
     r.unmount();
   });
 
