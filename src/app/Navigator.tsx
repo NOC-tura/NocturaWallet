@@ -599,9 +599,11 @@ function TransactionStatusScreenNav() {
   const route = useRoute<RouteProp<SendStackParamList, 'TransactionStatus'>>();
   const rootNav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const sendNav = useNavigation<NativeStackNavigationProp<SendStackParamList>>();
+  const isFocused = useIsFocused();
   return (
     <TransactionStatusScreen
       intent={route.params.intent}
+      isFocused={isFocused}
       onDashboard={() => {
         // Dismiss SendModal stack then ensure Home tab is active. Passing
         // {screen: 'HomeTab'} prevents landing on whichever tab was last

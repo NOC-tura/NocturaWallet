@@ -74,6 +74,17 @@ jest.mock('../../screens/presale/PresaleBuyStatusScreen', () => ({
     return null;
   },
 }));
+interface SendStatusProps {
+  onDashboard: () => void;
+  isFocused?: boolean;
+}
+const mockSendStatusProps: SendStatusProps[] = [];
+jest.mock('../../screens/transparent/TransactionStatusScreen', () => ({
+  TransactionStatusScreen: (p: SendStatusProps) => {
+    mockSendStatusProps.push(p);
+    return null;
+  },
+}));
 jest.mock('../../screens/presale/PresaleBuyConfirmScreen', () => ({PresaleBuyConfirmScreen: () => null}));
 
 const homeRoutes = (ref: {getRootState: () => NavigationState | undefined}) =>
@@ -170,5 +181,21 @@ describe('presale buy status — what the navigator does around it', () => {
     const tabs = findNested(ref.getRootState(), 'MainTabs') as NavigationState;
     expect(tabs.routes[tabs.index]?.name).toBe('HomeTab');
     expect(homeRoutes(ref)).toEqual(['Dashboard', 'PresaleBuyStatus']);
+  });
+});
+
+describe('Send #21 — its Back listener follows focus', () => {
+  it('6b (review I1/I2): isFocused is wired — true on #21, false once Done has put the tabs above it (the screen is still mounted)', () => {
+    mockSendStatusProps.length = 0;
+    const {ref, go} = mount(true);
+    go('MainTabs');
+    go('SendModal', {screen: 'TransactionStatus', params: {intent: {from: {address: 'So11111111111111111111111111111111111111112'}}}});
+    const last = () => mockSendStatusProps[mockSendStatusProps.length - 1]!;
+    expect(last().isFocused).toBe(true);
+    const renders = mockSendStatusProps.length;
+    act(() => last().onDashboard());
+    expect(ref.getRootState()?.routes.map(r => r.name)).toEqual(expect.arrayContaining(['SendModal']));
+    expect(mockSendStatusProps.length).toBeGreaterThan(renders); // it re-rendered: still mounted
+    expect(last().isFocused).toBe(false);
   });
 });
