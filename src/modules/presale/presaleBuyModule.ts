@@ -3,12 +3,16 @@ import {
   Keypair,
   TransactionMessage,
   VersionedTransaction,
+  type TransactionInstruction,
 } from '@solana/web3.js';
 // Self-import so resolveReferrer calls fetchAllocationRef through the module's
 // live export binding, which lets tests `jest.spyOn(presaleBuyModule,
 // 'fetchAllocationRef')` intercept it (a direct intra-module call is NOT
 // interceptable under the @react-native/babel CJS transform).
 import * as self from './presaleBuyModule';
+import {base58} from '@scure/base';
+import {SendMaybeSentError} from '../solana/landedSignature';
+import {withTimeout} from '../solana/withTimeout';
 import {getConnection} from '../solana/connection';
 import {estimatePriorityFee} from '../solana/priorityFee';
 import {KeychainManager} from '../keychain/keychainModule';
@@ -162,6 +166,40 @@ export {buildStablecoinPurchaseInstruction};
 /** Moved to core so the web quotes the same number. */
 export {estimateNocForUsd} from '../../../core/presale/buyInstructions';
 
+/** what the signer tells its caller the moment a buy is signed */
+export interface SignedPresaleBuy {
+  signature: string;
+  lastValidBlockHeight: number;
+  effectiveReferrerAddress: string | null;
+  /** the signed bytes — public data; re-sending them can never buy twice */
+  rawTransaction: Uint8Array;
+}
+export interface SubmitPresaleBuyOptions {
+  /** called once, after signing and BEFORE the first broadcast; if it throws, nothing is broadcast */
+  onSigned?: (signed: SignedPresaleBuy) => void;
+}
+
+/** React Native's fetch has no timeout: each read before signing is bounded (a timeout signs nothing) */
+export const PRE_SIGN_READ_TIMEOUT_MS = 12_000;
+/** each of the three broadcast tries; 3 × (12 s + 0.8 s) stays inside a blockhash's life */
+export const BROADCAST_TRY_TIMEOUT_MS = 12_000;
+
+/**
+ * A presale buy whose broadcast threw or timed out AFTER it was signed. The RPC may have accepted it (a
+ * timeout, a reset connection, or an earlier try that got through while a later one was refused as "already
+ * processed"), so it can still land until its blockhash expires. `code` is SendMaybeSentError's.
+ */
+export class PresaleBuyMaybeSentError extends SendMaybeSentError {
+  readonly effectiveReferrerAddress: string | null;
+  constructor(signature: string, lastValidBlockHeight: number, broadcastError: unknown, effectiveReferrerAddress: string | null) {
+    super(signature, lastValidBlockHeight, broadcastError);
+    this.name = 'PresaleBuyMaybeSentError';
+    this.effectiveReferrerAddress = effectiveReferrerAddress;
+  }
+}
+
+type ResolvedReferrer = Awaited<ReturnType<typeof resolveReferrer>>;
+
 const keychainManager = new KeychainManager();
 
 /**
@@ -216,11 +254,20 @@ export async function buildStablecoinPurchaseTx(
   return new VersionedTransaction(message);
 }
 
-/** Sign + broadcast a USDC/USDT purchase. Same safety as submitPresaleBuySol. */
-export async function submitPresaleBuyStablecoin(
-  token: StablecoinToken,
-  amountBaseUnits: bigint,
+/**
+ * Sign ONE buy with the transparent keypair and broadcast it. The 64-byte secret key is zero-filled in
+ * finally. Order: keychain → bounded reads (referrer, priority fee, blockhash, treasury) → sign → onSigned →
+ * up to three bounded tries of the SAME bytes (the network dedups by signature, so a repeat cannot buy
+ * twice). skipPreflight is FALSE (Helius's skipPreflight=true path is ~60 s slow for program transactions).
+ *
+ * From the moment it is signed the buy can land. If every try throws or times out the caller gets
+ * PresaleBuyMaybeSentError — EVERY rejection, a preflight refusal too: after a first try that timed out,
+ * "already processed" on the next means it is in, and the error text cannot tell the cases apart.
+ */
+async function signAndBroadcast(
   scheme: TransparentScheme,
+  instructionsFor: (user: PublicKey, priorityFee: number, r: ResolvedReferrer, treasury: PublicKey) => TransactionInstruction[],
+  opts: SubmitPresaleBuyOptions | undefined,
 ): Promise<{signature: string; lastValidBlockHeight: number; effectiveReferrerAddress: string | null}> {
   const mnemonic = await keychainManager.retrieveSeed();
   const seed = await mnemonicToSeed(mnemonic);
@@ -229,86 +276,60 @@ export async function submitPresaleBuyStablecoin(
   try {
     const signer = Keypair.fromSecretKey(secretKey);
     const captured = useReferralCaptureStore.getState().capturedReferrer;
-    const r = await self.resolveReferrer(signer.publicKey, captured);
+    const r = await withTimeout(self.resolveReferrer(signer.publicKey, captured), PRE_SIGN_READ_TIMEOUT_MS, 'presale referrer read');
     const connection = getConnection();
-    const priorityFee = await estimatePriorityFee(connection, 'fast');
-    const {blockhash, lastValidBlockHeight} = await connection.getLatestBlockhash();
+    const priorityFee = await withTimeout(estimatePriorityFee(connection, 'fast'), PRE_SIGN_READ_TIMEOUT_MS, 'priority fee read');
+    const {blockhash, lastValidBlockHeight} = await withTimeout(connection.getLatestBlockhash(), PRE_SIGN_READ_TIMEOUT_MS, 'blockhash read');
+    const treasury = await withTimeout(self.fetchTreasury(), PRE_SIGN_READ_TIMEOUT_MS, 'presale treasury read');
     const message = new TransactionMessage({
       payerKey: signer.publicKey,
       recentBlockhash: blockhash,
-      instructions: buildStablecoinInstructions(
-        signer.publicKey, token, amountBaseUnits, priorityFee, r, await self.fetchTreasury(),
-        derivedStablecoinAccount(signer.publicKey, token),
-      ),
+      instructions: instructionsFor(signer.publicKey, priorityFee, r, treasury),
     }).compileToV0Message();
     const tx = new VersionedTransaction(message);
     tx.sign([signer]);
     const raw = tx.serialize();
-    let signature: string | null = null;
+    // the fee payer's signature IS the transaction id — known here, whatever the network later answers
+    const signature = base58.encode(tx.signatures[0]);
+    const effectiveReferrerAddress = r.effectiveReferrerAddress;
+    // nothing has left the device yet: a throw here is a plain error
+    opts?.onSigned?.({signature, lastValidBlockHeight, effectiveReferrerAddress, rawTransaction: raw});
     let lastErr: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        signature = await connection.sendRawTransaction(raw, {skipPreflight: false, maxRetries: 2});
-        break;
+        await withTimeout(connection.sendRawTransaction(raw, {skipPreflight: false, maxRetries: 2}), BROADCAST_TRY_TIMEOUT_MS, 'presale broadcast');
+        return {signature, lastValidBlockHeight, effectiveReferrerAddress};
       } catch (e) {
         lastErr = e;
         await new Promise(res => setTimeout(res, 800));
       }
     }
-    if (signature === null) {
-      throw lastErr instanceof Error ? lastErr : new Error('Failed to broadcast presale buy');
-    }
-    return {signature, lastValidBlockHeight, effectiveReferrerAddress: r.effectiveReferrerAddress};
+    throw new PresaleBuyMaybeSentError(signature, lastValidBlockHeight, lastErr, effectiveReferrerAddress);
   } finally {
     zeroize(secretKey);
   }
 }
 
-/**
- * Sign + broadcast the SOL purchase with the transparent keypair. Mirrors
- * submitSwap: the 64-byte secret key is zeroized in finally. skipPreflight is
- * FALSE (Helius's skipPreflight=true path is ~60s slow for program txs);
- * resending the same signed tx is idempotent (network dedups by signature).
- */
-export async function submitPresaleBuySol(
+/** Sign + broadcast a USDC/USDT purchase (see signAndBroadcast). */
+export function submitPresaleBuyStablecoin(
+  token: StablecoinToken,
+  amountBaseUnits: bigint,
+  scheme: TransparentScheme,
+  opts?: SubmitPresaleBuyOptions,
+): Promise<{signature: string; lastValidBlockHeight: number; effectiveReferrerAddress: string | null}> {
+  return signAndBroadcast(
+    scheme,
+    (user, priorityFee, r, treasury) =>
+      buildStablecoinInstructions(user, token, amountBaseUnits, priorityFee, r, treasury, derivedStablecoinAccount(user, token)),
+    opts,
+  );
+}
+
+/** Sign + broadcast the SOL purchase (see signAndBroadcast). */
+export function submitPresaleBuySol(
   solLamports: bigint,
   scheme: TransparentScheme,
+  opts?: SubmitPresaleBuyOptions,
 ): Promise<{signature: string; lastValidBlockHeight: number; effectiveReferrerAddress: string | null}> {
-  const mnemonic = await keychainManager.retrieveSeed();
-  const seed = await mnemonicToSeed(mnemonic);
-  const {secretKey} = deriveTransparentKeypair(seed, scheme);
-  zeroize(seed);
-  try {
-    const signer = Keypair.fromSecretKey(secretKey);
-    const captured = useReferralCaptureStore.getState().capturedReferrer;
-    const r = await self.resolveReferrer(signer.publicKey, captured);
-    const connection = getConnection();
-    const priorityFee = await estimatePriorityFee(connection, 'fast');
-    const {blockhash, lastValidBlockHeight} = await connection.getLatestBlockhash();
-    const message = new TransactionMessage({
-      payerKey: signer.publicKey,
-      recentBlockhash: blockhash,
-      instructions: buildBuyInstructions(signer.publicKey, solLamports, priorityFee, r, await self.fetchTreasury()),
-    }).compileToV0Message();
-    const tx = new VersionedTransaction(message);
-    tx.sign([signer]);
-    const raw = tx.serialize();
-    let signature: string | null = null;
-    let lastErr: unknown;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        signature = await connection.sendRawTransaction(raw, {skipPreflight: false, maxRetries: 2});
-        break;
-      } catch (e) {
-        lastErr = e;
-        await new Promise(res => setTimeout(res, 800));
-      }
-    }
-    if (signature === null) {
-      throw lastErr instanceof Error ? lastErr : new Error('Failed to broadcast presale buy');
-    }
-    return {signature, lastValidBlockHeight, effectiveReferrerAddress: r.effectiveReferrerAddress};
-  } finally {
-    zeroize(secretKey);
-  }
+  return signAndBroadcast(scheme, (user, priorityFee, r, treasury) => buildBuyInstructions(user, solLamports, priorityFee, r, treasury), opts);
 }
