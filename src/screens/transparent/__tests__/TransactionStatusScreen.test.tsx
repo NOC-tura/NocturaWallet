@@ -896,6 +896,10 @@ describe('fix round 2 — a look-up that could not be answered never signs; Back
     r.rerender(ui(false)); // the dashboard is above it now
     await waitFor(() => expect(backHandlers.length).toBe(0));
     expect(onDashboard).toHaveBeenCalledTimes(1);
+    r.rerender(ui(true)); // focus returns (Back on the dashboard above it)
+    await waitFor(() => expect(backHandlers.length).toBe(1));
+    expect(pressBack()).toBe(true); // still "slow": Back is Done again
+    expect(onDashboard).toHaveBeenCalledTimes(2);
     r.unmount();
   }, 20_000);
 

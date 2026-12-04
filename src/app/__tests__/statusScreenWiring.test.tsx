@@ -195,6 +195,9 @@ describe('Send #21 — its Back listener follows focus', () => {
     const renders = mockSendStatusProps.length;
     act(() => last().onDashboard());
     expect(ref.getRootState()?.routes.map(r => r.name)).toEqual(expect.arrayContaining(['SendModal']));
+    const rootRoutes = ref.getRootState()?.routes.map(r => r.name) ?? [];
+    expect(rootRoutes[rootRoutes.length - 1]).toBe('MainTabs'); // the tabs are ABOVE #21, not just somewhere
+    expect(rootRoutes.indexOf('SendModal')).toBeLessThan(rootRoutes.length - 1);
     expect(mockSendStatusProps.length).toBeGreaterThan(renders); // it re-rendered: still mounted
     expect(last().isFocused).toBe(false);
   });
