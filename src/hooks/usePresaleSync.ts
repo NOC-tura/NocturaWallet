@@ -1,8 +1,9 @@
 import {useEffect} from 'react';
-import {useQuery} from '@tanstack/react-query';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {PublicKey} from '@solana/web3.js';
 import {fetchPresaleStats, fetchUserAllocation} from '../modules/presale/presaleModule';
 import {fetchOnChainAllocation, fetchTgeTimestamp} from '../modules/presale/presaleBuyModule';
+import {listOpenBuys, settleOpenBuys} from '../modules/presale/openBuys';
 import {usePresaleStore} from '../store/zustand/presaleStore';
 import {useWalletStore} from '../store/zustand/walletStore';
 import {isPresaleEnabled} from '../constants/chain';
@@ -41,6 +42,7 @@ export function usePresaleSync(): {isPaused: boolean} {
   const setStageInfo = usePresaleStore(s => s.setStageInfo);
   const setAllocation = usePresaleStore(s => s.setAllocation);
   const setTgeTimestamp = usePresaleStore(s => s.setTgeTimestamp);
+  const queryClient = useQueryClient();
 
   const statsQ = useQuery({
     queryKey: ['presaleStats'],
@@ -67,6 +69,25 @@ export function usePresaleSync(): {isPaused: boolean} {
     staleTime: 60 * 60_000,
     retry: 1,
   });
+
+  // presale-buy-resend (ruling O5): a presale buy that was signed and whose outcome was never seen — the app
+  // was closed, or its status screen was left — is settled once when the dashboard mounts: recorded with the
+  // coordinator if it landed, forgotten if it can no longer land. Bounded by timeouts, never throws, and it
+  // asks the chain nothing when this wallet has no open buy.
+  useEffect(() => {
+    if (!presale || address == null || listOpenBuys(address).length === 0) {
+      return;
+    }
+    let cancelled = false;
+    void settleOpenBuys(address).then(settled => {
+      if (!cancelled && settled.landed.length > 0) {
+        queryClient.invalidateQueries({queryKey: ['presaleAllocation']}).catch(() => undefined);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [presale, address, queryClient]);
 
   useEffect(() => {
     if (tgeQ.data != null) {
