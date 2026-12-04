@@ -175,7 +175,11 @@ export interface SignedPresaleBuy {
   rawTransaction: Uint8Array;
 }
 export interface SubmitPresaleBuyOptions {
-  /** called once, after signing and BEFORE the first broadcast; if it throws, nothing is broadcast */
+  /**
+   * called once, after signing and BEFORE the first broadcast; if it throws, nothing is broadcast.
+   * SYNCHRONOUS only: a returned promise is not awaited, so its rejection would not stop the broadcast.
+   * It receives a copy of the signed bytes; mutating it cannot change what is broadcast.
+   */
   onSigned?: (signed: SignedPresaleBuy) => void;
 }
 
@@ -279,8 +283,9 @@ async function signAndBroadcast(
     const r = await withTimeout(self.resolveReferrer(signer.publicKey, captured), PRE_SIGN_READ_TIMEOUT_MS, 'presale referrer read');
     const connection = getConnection();
     const priorityFee = await withTimeout(estimatePriorityFee(connection, 'fast'), PRE_SIGN_READ_TIMEOUT_MS, 'priority fee read');
-    const {blockhash, lastValidBlockHeight} = await withTimeout(connection.getLatestBlockhash(), PRE_SIGN_READ_TIMEOUT_MS, 'blockhash read');
     const treasury = await withTimeout(self.fetchTreasury(), PRE_SIGN_READ_TIMEOUT_MS, 'presale treasury read');
+    // read last: the blockhash is as fresh as possible when the buy is signed
+    const {blockhash, lastValidBlockHeight} = await withTimeout(connection.getLatestBlockhash(), PRE_SIGN_READ_TIMEOUT_MS, 'blockhash read');
     const message = new TransactionMessage({
       payerKey: signer.publicKey,
       recentBlockhash: blockhash,
@@ -289,11 +294,13 @@ async function signAndBroadcast(
     const tx = new VersionedTransaction(message);
     tx.sign([signer]);
     const raw = tx.serialize();
+    // the key is needed no longer: wipe it now, not after up to ~38 s of broadcasting (the finally stays as a fallback)
+    zeroize(secretKey);
     // the fee payer's signature IS the transaction id — known here, whatever the network later answers
     const signature = base58.encode(tx.signatures[0]);
     const effectiveReferrerAddress = r.effectiveReferrerAddress;
     // nothing has left the device yet: a throw here is a plain error
-    opts?.onSigned?.({signature, lastValidBlockHeight, effectiveReferrerAddress, rawTransaction: raw});
+    opts?.onSigned?.({signature, lastValidBlockHeight, effectiveReferrerAddress, rawTransaction: raw.slice()});
     let lastErr: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -301,7 +308,7 @@ async function signAndBroadcast(
         return {signature, lastValidBlockHeight, effectiveReferrerAddress};
       } catch (e) {
         lastErr = e;
-        await new Promise(res => setTimeout(res, 800));
+        if (attempt < 2) await new Promise(res => setTimeout(res, 800));
       }
     }
     throw new PresaleBuyMaybeSentError(signature, lastValidBlockHeight, lastErr, effectiveReferrerAddress);

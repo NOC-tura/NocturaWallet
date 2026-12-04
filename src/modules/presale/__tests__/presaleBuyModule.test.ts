@@ -432,6 +432,7 @@ import {
 } from '../presaleBuyModule';
 import {useReferralCaptureStore} from '../../../store/zustand/referralCaptureStore';
 import {base58} from '@scure/base';
+import {estimatePriorityFee} from '../../solana/priorityFee';
 import {maybeSentOf} from '../../solana/landedSignature';
 import {PRE_SIGN_READ_TIMEOUT_MS, BROADCAST_TRY_TIMEOUT_MS} from '../presaleBuyModule';
 
@@ -684,6 +685,7 @@ describe('Task 4 — bundle register_referrer into the buy tx', () => {
         throw new Error('rpc down');
       });
       const err = await submitPresaleBuySol(2_000_000_000n, SCHEME, {onSigned}).catch((e: unknown) => e);
+      expect((err as Error).message).toBe('rpc down');
       expect(maybeSentOf(err)).toBeNull();
       expect(onSigned).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
@@ -698,16 +700,30 @@ describe('Task 4 — bundle register_referrer into the buy tx', () => {
       expect(send).toHaveBeenCalledTimes(3);
     }, 15_000);
 
-    it('1g: a pre-sign read that never settles → a plain timeout error; nothing signed, nothing broadcast', async () => {
+    describe.each(['blockhash', 'referrer', 'priority fee', 'treasury'] as const)('1g: the %s read never settles', which => {
+      it('→ a plain timeout error; nothing signed, nothing broadcast', async () => {
+        noAllocation();
+        const send = jest.fn();
+        const onSigned = jest.fn();
+        connectionWith(send, which === 'blockhash' ? never : undefined);
+        if (which === 'referrer') jest.spyOn(presaleBuyModule, 'resolveReferrer').mockImplementation(never);
+        if (which === 'treasury') jest.spyOn(presaleBuyModule, 'fetchTreasury').mockImplementation(never);
+        if (which === 'priority fee') (estimatePriorityFee as jest.Mock).mockImplementationOnce(never);
+        const err = await submitPresaleBuySol(2_000_000_000n, SCHEME, {onSigned}).catch((e: unknown) => e);
+        expect((err as Error).name).toBe('TimeoutError');
+        expect((err as Error).message).toContain(`${which} read timed out`);
+        expect(maybeSentOf(err)).toBeNull();
+        expect(onSigned).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      });
+    });
+
+    it('1k: mutating the bytes handed to onSigned cannot change what is broadcast', async () => {
       noAllocation();
-      const send = jest.fn();
-      const onSigned = jest.fn();
-      connectionWith(send, never);
-      const err = await submitPresaleBuySol(2_000_000_000n, SCHEME, {onSigned}).catch((e: unknown) => e);
-      expect((err as Error).name).toBe('TimeoutError');
-      expect(maybeSentOf(err)).toBeNull();
-      expect(onSigned).not.toHaveBeenCalled();
-      expect(send).not.toHaveBeenCalled();
+      const send = jest.fn(async (_raw: Uint8Array) => 'x');
+      connectionWith(send);
+      await submitPresaleBuySol(2_000_000_000n, SCHEME, {onSigned: s => s.rawTransaction.fill(0)});
+      expect(send.mock.calls[0][0].some(b => b !== 0)).toBe(true);
     });
 
     it('1h: the real bounds — three tries fit inside a blockhash (about 60 s)', () => {
