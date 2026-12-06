@@ -26,10 +26,12 @@ export interface AtSlot<T> {
 
 /**
  * SOL balance in lamports with the slot it was read at — for a caller that must know the node has seen a
- * given slot (a presale buy that just landed). Same limiter key as getBalance.
+ * given slot (a presale buy that just landed).
  */
 export async function getBalanceAtSlot(connection: Connection, publicKey: PublicKey): Promise<AtSlot<bigint>> {
-  return rpcLimiter.execute(`getBalance:${publicKey.toBase58()}`, async () => {
+  // its own limiter key (re-review N2): the limiter hands a caller the in-flight promise of the same key, and
+  // a plain getBalance answer has no slot — sharing the key would pass the floor check vacuously
+  return rpcLimiter.execute(`getBalanceAtSlot:${publicKey.toBase58()}`, async () => {
     const r = await connection.getBalanceAndContext(publicKey);
     return {value: BigInt(r.value), slot: r.context.slot};
   });
@@ -108,9 +110,9 @@ export async function getTokenAccounts(
   return rpcLimiter.execute(`getTokenAccounts:${owner.toBase58()}`, () => tokenAccountsOf(connection, owner, TOKEN_PROGRAM_ID));
 }
 
-/** getTokenAccounts with the slot the node answered at. Same limiter key. */
+/** getTokenAccounts with the slot the node answered at (its own limiter key, as getBalanceAtSlot). */
 export async function getTokenAccountsAtSlot(connection: Connection, owner: PublicKey): Promise<AtSlot<TokenAccount[]>> {
-  return rpcLimiter.execute(`getTokenAccounts:${owner.toBase58()}`, () =>
+  return rpcLimiter.execute(`getTokenAccountsAtSlot:${owner.toBase58()}`, () =>
     tokenAccountsAtSlotOf(connection, owner, TOKEN_PROGRAM_ID),
   );
 }

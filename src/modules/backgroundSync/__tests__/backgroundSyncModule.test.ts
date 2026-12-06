@@ -516,6 +516,29 @@ describe('backgroundSyncModule', () => {
       expect(mockBalanceAt).toHaveBeenCalledTimes(1);
     });
 
+    it('re-review N1: the wallet changes during the wait → no read for the OLD wallet; the new wallet\'s sync is not displaced', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const before = deferred<bigint>();
+      const newBal = deferred<bigint>();
+      mockGetBalance.mockImplementationOnce(() => before.promise).mockImplementationOnce(() => newBal.promise);
+      mockGetTokenAccounts.mockResolvedValue([]);
+      mockBalanceAt.mockResolvedValue({value: BigInt(300), slot: 100});
+      mockTokensAt.mockResolvedValue({value: [], slot: 100});
+      const old = forceSync();
+      const fresh = forceFreshSync(100);
+      useWalletStore.getState().reset();
+      useWalletStore.getState().setPublicKey('NewWallet1111');
+      const newSync = forceSync(); // the new wallet's own read
+      before.resolve(BigInt(700));
+      await old;
+      await Promise.resolve();
+      expect(forceSync()).toBe(newSync); // still the slot holder
+      newBal.resolve(BigInt(5));
+      await expect(fresh).resolves.toMatchObject({solBalance: '5'}); // it joined the new wallet's read
+      expect(mockBalanceAt).not.toHaveBeenCalled(); // never read for the old wallet
+      expect(useWalletStore.getState().solBalance).toBe('5');
+    });
+
     it('a running sync with a LOWER floor does not vouch → waited out, then read again with the higher floor', async () => {
       useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
       const bal = deferred<{value: bigint; slot: number}>();

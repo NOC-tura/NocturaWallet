@@ -1,8 +1,10 @@
 import {Connection, PublicKey} from '@solana/web3.js';
 import {
   getBalance,
+  getBalanceAtSlot,
   getMultipleBalances,
   getTokenAccounts,
+  getTokenAccountsAtSlot,
   getAccountInfo,
 } from '../queries';
 
@@ -123,5 +125,37 @@ describe('getAccountInfo', () => {
     const connection = {getAccountInfo: jest.fn(async () => null)} as never;
     const res = await getAccountInfo(connection, {toBase58: () => 'X'} as never);
     expect(res).toEqual({exists: false, executable: false});
+  });
+});
+
+// presale SOL refresh (2026-12-06): reads that report the slot they were answered at
+describe('reads at a slot', () => {
+  const owner = new PublicKey('So11111111111111111111111111111111111111112');
+
+  it('getBalanceAtSlot returns the lamports and the context slot', async () => {
+    const connection = new Connection('https://api.mainnet-beta.solana.com');
+    (connection.getBalanceAndContext as jest.Mock).mockResolvedValueOnce({context: {slot: 4242}, value: 7});
+    await expect(getBalanceAtSlot(connection, owner)).resolves.toEqual({value: 7n, slot: 4242});
+  });
+
+  it('getTokenAccountsAtSlot returns the accounts and the context slot', async () => {
+    const connection = new Connection('https://api.mainnet-beta.solana.com');
+    (connection.getParsedTokenAccountsByOwner as jest.Mock).mockResolvedValueOnce({context: {slot: 99}, value: []});
+    await expect(getTokenAccountsAtSlot(connection, owner)).resolves.toEqual({value: [], slot: 99});
+  });
+
+  it('re-review N2: a plain read and an at-slot read running together are NOT handed each other\'s promise', async () => {
+    const connection = new Connection('https://api.mainnet-beta.solana.com');
+    (connection.getBalance as jest.Mock).mockResolvedValueOnce(5);
+    (connection.getBalanceAndContext as jest.Mock).mockResolvedValueOnce({context: {slot: 12}, value: 6});
+    const [plain, atSlot] = await Promise.all([getBalance(connection, owner), getBalanceAtSlot(connection, owner)]);
+    expect(plain).toBe(5n);
+    expect(atSlot).toEqual({value: 6n, slot: 12});
+    (connection.getParsedTokenAccountsByOwner as jest.Mock)
+      .mockResolvedValueOnce({context: {slot: 1}, value: []})
+      .mockResolvedValueOnce({context: {slot: 13}, value: []});
+    const [tokens, tokensAtSlot] = await Promise.all([getTokenAccounts(connection, owner), getTokenAccountsAtSlot(connection, owner)]);
+    expect(tokens).toEqual([]);
+    expect(tokensAtSlot).toEqual({value: [], slot: 13});
   });
 });

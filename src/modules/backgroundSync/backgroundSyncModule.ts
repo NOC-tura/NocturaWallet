@@ -93,6 +93,10 @@ export async function forceFreshSync(minSlot: number | null = null): Promise<Syn
     await running.promise;
     waited = true;
   }
+  // re-review N1: the wallet may have changed during a wait (wipe / import) — never start a read for the old one
+  if (useWalletStore.getState().publicKey !== publicKey) {
+    return forceSync();
+  }
   return startOrJoin(publicKey, minSlot);
 }
 
