@@ -19,18 +19,20 @@ const mockSubmitStable = jest.fn();
 jest.mock('../../../modules/presale/presaleBuyModule', () => ({
   submitPresaleBuySol: (...a: unknown[]) => mockSubmitSol(...a),
   submitPresaleBuyStablecoin: (...a: unknown[]) => mockSubmitStable(...a),
-  estimateNocForSol: () => 1000,
+  estimateNocForSol: (sol: number, usd: number) => sol * usd * 10, // 1000 at the default $100
   estimateNocForUsd: () => 1000,
 }));
 jest.mock('../../../modules/keyDerivation/derivationScheme', () => ({loadTransparentScheme: () => ({kind: 'slip10', account: 0})}));
 const mockRecord = jest.fn(async (_rec: unknown) => undefined);
 jest.mock('../../../modules/presale/presaleModule', () => ({recordPresalePurchase: (rec: unknown) => mockRecord(rec)}));
-jest.mock('../../../hooks/useResolvedPrices', () => ({useResolvedPrices: () => ({prices: {native: {usd: 100}}, havePrices: true})}));
+let mockSolUsd = 100;
+jest.mock('../../../hooks/useResolvedPrices', () => ({useResolvedPrices: () => ({prices: {native: {usd: mockSolUsd}}, havePrices: true})}));
 const mockStatus = jest.fn();
 const mockHeight = jest.fn();
 const mockResend = jest.fn();
+const mockTx = jest.fn();
 jest.mock('../../../modules/solana/connection', () => ({
-  getConnection: () => ({getSignatureStatus: mockStatus, getBlockHeight: mockHeight, sendRawTransaction: mockResend}),
+  getConnection: () => ({getSignatureStatus: mockStatus, getBlockHeight: mockHeight, sendRawTransaction: mockResend, getTransaction: mockTx}),
 }));
 jest.mock('../../../store/mmkv/instances', () => ({
   mmkvPublic: {set: jest.fn(), getString: jest.fn(), getBoolean: jest.fn().mockReturnValue(false), remove: jest.fn()},
@@ -120,6 +122,8 @@ const show = (paymentToken: 'SOL' | 'USDC' = 'SOL') => {
 
 beforeEach(() => {
   mockFreshSync.mockClear();
+  mockTx.mockReset().mockResolvedValue(null);
+  mockSolUsd = 100;
   mockSubmitSol.mockReset();
   mockSubmitStable.mockReset();
   mockStatus.mockReset();
@@ -1301,6 +1305,99 @@ describe('honesty fix (2026-12-06): "You pay" until success; a pre-sign failure 
     expect(r.getByText('storage timeout')).toBeTruthy(); // the raw error stays where a signature exists
     expect(r.queryByText(/Nothing was signed/)).toBeNull();
     expect(r.queryByText(NETWORK_SUB)).toBeNull();
+    r.unmount();
+  });
+});
+
+describe('receipt (2026-12-06): a finished purchase shows what the chain recorded, never a re-priced estimate', () => {
+  const P = '6nTTJwtDuxjv8C1JMsajYQapmPAGrC3QF1w5nu9LXJvt';
+  const landedLogs = [
+    `Program ${P} invoke [1]`,
+    'Program log: SOL amount: 1000000000 lamports, SOL price: $6160000100 (expo: -8), USD value: 6160 cents',
+    'Program log: Allocation recorded: 410666675333 tokens to user, 0 referral bonus',
+    `Program ${P} success`,
+  ];
+  const figure = (r: ReturnType<typeof show>) => r.getByTestId('presale-status-noc');
+
+  it('R1: the buy lands → the NOC and USD value from its own transaction, with no "≈"', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(confirmed(5));
+    mockHeight.mockResolvedValue(0);
+    mockTx.mockResolvedValue({meta: {err: null, logMessages: landedLogs}});
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    await waitFor(() => expect(figure(r).props.children).toBe('410.66')); // 410.666… cut, never rounded up
+    expect(r.getByText('Paid 1 SOL · $61.60')).toBeTruthy();
+    expect(mockTx).toHaveBeenCalledWith('P1', {commitment: 'confirmed', maxSupportedTransactionVersion: 0});
+    r.unmount();
+  });
+
+  it('R2: the receipt cannot be read → the estimate stays, marked "≈" / "~"', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(confirmed(5));
+    mockHeight.mockResolvedValue(0);
+    mockTx.mockRejectedValue(new Error('down'));
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    await waitFor(() => expect(mockTx).toHaveBeenCalled());
+    expect(figure(r).props.children).toBe('≈ 1,000.00');
+    expect(r.getByText('Paid 1 SOL · ~$100.00')).toBeTruthy();
+    r.unmount();
+  });
+
+  it('R3: the SOL price moves after the order was shown → the estimate does not move with it', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(figure(r).props.children).toBe('≈ 1,000.00'));
+    mockSolUsd = 200; // the price ticks while the order is pending
+    mockStatus.mockResolvedValue(confirmed(5));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(figure(r).props.children).toBe('≈ 1,000.00');
+    expect(r.getByText('Paid 1 SOL · ~$100.00')).toBeTruthy();
+    r.unmount();
+  });
+
+  it('R5: the transaction is not served yet on the first ask → asked again, and its receipt is shown', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(confirmed(5));
+    mockHeight.mockResolvedValue(0);
+    mockTx.mockResolvedValueOnce(null).mockResolvedValue({meta: {err: null, logMessages: landedLogs}});
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(figure(r).props.children).toBe('≈ 1,000.00');
+    await waitFor(() => expect(figure(r).props.children).toBe('410.66'), {timeout: 10_000}); // one 2 s pause; slack for a loaded CI
+    expect(mockTx).toHaveBeenCalledTimes(2);
+    r.unmount();
+  }, 15_000);
+
+  it('R6 (review M2): a Retry after the price moved → that attempt is estimated at the NEW price (and then kept)', async () => {
+    mockSubmitSol.mockRejectedValueOnce(new Error('Network request failed'));
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    expect(figure(r).props.children).toBe('≈ 1,000.00');
+    mockSolUsd = 200; // minutes later
+    mockSubmitSol.mockImplementationOnce(signs('P2', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(confirmed(5));
+    mockHeight.mockResolvedValue(0);
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(figure(r).props.children).toBe('≈ 2,000.00');
+    expect(r.getByText('Paid 1 SOL · ~$200.00')).toBeTruthy();
+    r.unmount();
+  });
+
+  it('R4: a transaction whose logs hold no receipt (or a failed one) → the estimate stays', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(confirmed(5));
+    mockHeight.mockResolvedValue(0);
+    mockTx.mockResolvedValue({meta: {err: null, logMessages: ['Program log: nothing here']}});
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    await waitFor(() => expect(mockTx).toHaveBeenCalled());
+    await tick(50);
+    expect(figure(r).props.children).toBe('≈ 1,000.00');
     r.unmount();
   });
 });

@@ -22,6 +22,7 @@ import {usePresaleStore} from '../../store/zustand/presaleStore';
 import {useResolvedPrices} from '../../hooks/useResolvedPrices';
 import {highestSlot, refreshAfterLandedBuy} from '../../hooks/usePresaleSync';
 import {forceFreshSync} from '../../modules/backgroundSync/backgroundSyncModule';
+import {readLandedBuyReceipt, type LandedBuyReceipt} from '../../modules/presale/landedBuyReceipt';
 import {PRESALE_STAGE_PRICES} from '../../constants/presale';
 import {maybeSentOf, type LandedLookup} from '../../modules/solana/landedSignature';
 import {withTimeout} from '../../modules/solana/withTimeout';
@@ -87,6 +88,9 @@ const POLL_MS = 500;
 const LEFT_POLL_MS = 5_000;
 /** React Native's fetch has no timeout — every read here is bounded; a timeout is "no answer" */
 const RPC_READ_TIMEOUT_MS = 8_000;
+/** reading the landed buy's own transaction for its receipt: tries, and the pause between them */
+const RECEIPT_TRIES = 6;
+const RECEIPT_RETRY_MS = 2_000;
 const LOOKUP_TIMEOUT_MS = 15_000;
 
 // ── Lazy imports — wrapped in try/catch so Jest/stub envs don't crash ─────────
@@ -200,6 +204,11 @@ function formatNoc(value: number): string {
   });
 }
 
+/** the chain's figure, shown without "≈": cut (never rounded up) to 2 decimals — never more than was recorded */
+function formatNocExact(base: bigint): string {
+  return formatNoc(Number(base / 10_000_000n) / 100);
+}
+
 function formatUsd(value: number): string {
   return value.toLocaleString('en-US', {
     minimumFractionDigits: 2,
@@ -275,9 +284,49 @@ export function PresaleBuyStatusScreen({
   const stableAmount = Number(units) / 1e6;
   const paymentAmount = isSol ? solAmount : stableAmount;
   const usdValue = isSol ? solAmount * solUsd : stableAmount;
-  const nocEstimate = isSol
+  const liveNocEstimate = isSol
     ? estimateNocForSol(solAmount, solUsd, stagePriceUsd)
     : estimateNocForUsd(stableAmount, stagePriceUsd);
+  /**
+   * Phone check 2026-12-06: the figure was re-priced on every price tick, so a finished purchase showed a
+   * changing amount. The estimate is taken ONCE, at the first render that has a price, and kept for this
+   * order; once it lands, the chain's own receipt replaces it.
+   */
+  const frozenEstimate = useRef<{noc: number; usd: number} | null>(null);
+  if (frozenEstimate.current === null && (!isSol || solUsd > 0)) {
+    frozenEstimate.current = {noc: liveNocEstimate, usd: usdValue};
+  }
+  const nocEstimate = frozenEstimate.current?.noc ?? liveNocEstimate;
+  const usdEstimate = frozenEstimate.current?.usd ?? usdValue;
+  /** what the landed buy recorded, read from its transaction — null until read (or when it cannot be) */
+  const [receipt, setReceipt] = useState<LandedBuyReceipt | null>(null);
+
+  // the receipt of THIS order's landed buy (never an earlier purchase's: that one hides the figure card)
+  useEffect(() => {
+    if (stage !== 'success' || signature === null || getConnection === null) return;
+    const connect = getConnection;
+    let cancelled = false;
+    const read = async () => {
+      for (let i = 0; i < RECEIPT_TRIES && !cancelled; i++) {
+        if (i > 0) await new Promise(res => setTimeout(res, RECEIPT_RETRY_MS));
+        if (cancelled) return;
+        try {
+          const got = await withTimeout(readLandedBuyReceipt(connect(), signature), RPC_READ_TIMEOUT_MS, 'buy receipt');
+          if (cancelled) return;
+          if (got !== null) {
+            setReceipt(got);
+            return;
+          }
+        } catch {
+          // no answer — try again; after the last try the estimate stays, marked as one
+        }
+      }
+    };
+    read().catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [stage, signature]);
 
   /** every signature this screen signed, across Retries — asked about before anything is signed again */
   const issued = useRef<string[]>([]);
@@ -424,6 +473,8 @@ export function PresaleBuyStatusScreen({
       // yet", "closed before it finished") keeps the earlier attempt's hash and link — the user's outside check.
       setSignature(null);
       setSlot(null);
+      // review M2: this attempt is priced now — a Retry minutes later must not keep the first attempt's estimate
+      frozenEstimate.current = null;
       // an object field, not a `let`: it is assigned only inside callbacks, and TypeScript would keep a `let`
       // narrowed to 'sending' in this function's body (TS2367 on every later comparison)
       const broadcast: {state: Broadcast} = {state: 'sending'};
@@ -704,6 +755,8 @@ export function PresaleBuyStatusScreen({
   const notice = stage === 'failed' && failedTitle !== null;
   /** …and of those, the two that are about ANOTHER purchase: this order's figures and hash are not shown */
   const earlierNotice = stage === 'failed' && earlierSignature !== null;
+  /** the chain's own figures replace the estimate only on THIS order's success */
+  const shownReceipt = stage === 'success' ? receipt : null;
 
   // Ruling 2026-12-04: `left` is about a screen the user is NOT on. When this screen is focused again (Back on
   // the dashboard that Done pushed), it is the screen on top once more: Back and the Home tab must agree, so
@@ -808,8 +861,8 @@ export function PresaleBuyStatusScreen({
               {stage === 'success' ? 'You received' : 'You buy'}
             </Text>
             <View className="flex-row items-baseline gap-2">
-              <Text className="text-fg-primary font-geist-semibold" style={{fontSize: 28}}>
-                ≈ {formatNoc(nocEstimate)}
+              <Text testID="presale-status-noc" className="text-fg-primary font-geist-semibold" style={{fontSize: 28}}>
+                {shownReceipt ? formatNocExact(shownReceipt.nocBase) : `≈ ${formatNoc(nocEstimate)}`}
               </Text>
               <Text variant="body" className="text-fg-secondary">
                 NOC
@@ -818,7 +871,13 @@ export function PresaleBuyStatusScreen({
             <Text variant="caption" className="text-fg-tertiary">
               {stage === 'success' ? 'Paid' : 'You pay'}{' '}
               {isSol
-                ? `${formatSol(solAmount)} SOL${solUsd > 0 ? ` · ~$${formatUsd(usdValue)}` : ''}`
+                ? `${formatSol(solAmount)} SOL${
+                    shownReceipt?.usdCents != null
+                      ? ` · $${formatUsd(Number(shownReceipt.usdCents) / 100)}`
+                      : solUsd > 0
+                        ? ` · ~$${formatUsd(usdEstimate)}`
+                        : ''
+                  }`
                 : `${formatStable(stableAmount)} ${paymentToken}`}
             </Text>
           </View>
