@@ -335,9 +335,6 @@ export function PresaleBuyStatusScreen({
       setNotRetryable(false);
       setFailedTitle(null);
       setEarlierSignature(null);
-      // nothing from an earlier attempt may sit on this attempt's card (its Tx hash, slot, Solscan link)
-      setSignature(null);
-      setSlot(null);
 
       // Guard: in stub/test env all required modules may be null — exit gracefully
       if (
@@ -421,6 +418,11 @@ export function PresaleBuyStatusScreen({
 
       // ── Sign ONE transaction ───────────────────────────────────────────────
       // No await between the `cancelled` checks above and the signer call below.
+      // Only an attempt that reaches the signer starts with a clean card: nothing from an earlier attempt (its Tx
+      // hash, slot, Solscan link) may sit beside this one's result. A run refused at a gate above ("Could not check
+      // yet", "closed before it finished") keeps the earlier attempt's hash and link — the user's outside check.
+      setSignature(null);
+      setSlot(null);
       // an object field, not a `let`: it is assigned only inside callbacks, and TypeScript would keep a `let`
       // narrowed to 'sending' in this function's body (TS2367 on every later comparison)
       const broadcast: {state: Broadcast} = {state: 'sending'};
@@ -446,6 +448,7 @@ export function PresaleBuyStatusScreen({
           const watch = (s: Signed, record: PresalePurchaseRecord) => {
             records.current.set(s.signature, record);
             issued.current.push(s.signature);
+            anyAttemptSigned.current = true; // a signer that never called onSigned still produced a signature
             registered = true;
             lockSigner(false); // watched from here: the stage (in flight) and the registry take over
             setIssuedAny(true);

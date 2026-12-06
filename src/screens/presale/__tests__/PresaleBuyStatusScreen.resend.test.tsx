@@ -1208,6 +1208,35 @@ describe('honesty fix (2026-12-06): "You pay" until success; a pre-sign failure 
     r.unmount();
   });
 
+  it('H13 (R1-I1): a Retry whose look-up cannot answer → "Could not check yet" KEEPS the earlier attempt\'s Tx hash and Solscan link', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1SIGNATURE', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy());
+    expect(r.getByText('Tx hash')).toBeTruthy();
+    mockStatus.mockImplementation(rpcDown);
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText('Could not check yet')).toBeTruthy());
+    expect(mockSubmitSol).toHaveBeenCalledTimes(1);
+    expect(r.getByText('Tx hash')).toBeTruthy();
+    expect(r.getByTestId('presale-status-solscan')).toBeTruthy();
+    r.unmount();
+  });
+
+  it('H14 (R1-M1): a signer that never called onSigned (accepted) → lands failed → Retry pre-sign reject says "Nothing new was signed."', async () => {
+    mockSubmitSol.mockImplementationOnce(async () => sent('P1', 1000));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy());
+    mockSubmitSol.mockRejectedValueOnce(new Error(RAW_NETWORK));
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText('Could not reach the network. Nothing new was signed.')).toBeTruthy());
+    expect(r.queryByText(/Nothing was signed/)).toBeNull();
+    r.unmount();
+  });
+
   it('H4: success still says "Paid …" (and "You received"), never "You pay"', async () => {
     mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
     mockStatus.mockResolvedValue(confirmed(7));
