@@ -29,7 +29,9 @@ export const BUY_EXPIRED = "Transaction expired — the network didn't include i
 /** the signer rejected before onSigned (its pre-sign reads, the keychain) — no signature exists */
 export const BUY_NOTHING_SIGNED = 'Nothing was signed and no funds were sent.';
 export const BUY_PRE_SIGN_NETWORK = `Could not reach the network. ${BUY_NOTHING_SIGNED}`;
-/** any other pre-sign rejection: the friendly message, ended with a period, then BUY_NOTHING_SIGNED */
+/** a pre-sign rejection that maps only to the generic TX_SEND_FAILED */
+export const BUY_PRE_SIGN_FAILED = `The purchase could not be prepared. ${BUY_NOTHING_SIGNED}`;
+/** a pre-sign rejection with a specific mapErr message, ended with a period, then BUY_NOTHING_SIGNED */
 export const buyPreSignFailed = (friendly: string): string =>
   `${/[.!?…]$/.test(friendly) ? friendly : `${friendly}.`} ${BUY_NOTHING_SIGNED}`;
 

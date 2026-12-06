@@ -1098,16 +1098,33 @@ describe('honesty fix (2026-12-06): "You pay" until success; a pre-sign failure 
     }
   });
 
-  it('H3: a pre-sign non-network rejection → the friendly message, a period, then "Nothing was signed…"; no raw message; "You pay"', async () => {
+  it('H3: a pre-sign non-network rejection that maps to the generic TX_SEND_FAILED → exactly "The purchase could not be prepared. Nothing was signed…"; no raw message; "You pay"', async () => {
     mockSubmitSol.mockRejectedValueOnce(new Error('keychain cancelled'));
     const r = show();
     await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
-    expect(r.getByText('Transaction failed to send. Nothing was signed and no funds were sent.')).toBeTruthy();
+    expect(r.getByText('The purchase could not be prepared. Nothing was signed and no funds were sent.')).toBeTruthy();
+    expect(r.queryByText(/Transaction failed to send/)).toBeNull();
     expect(r.queryByText('keychain cancelled')).toBeNull();
     expect(r.queryByText(NETWORK_SUB)).toBeNull();
     expect(r.getByText(/^You pay /)).toBeTruthy();
     expect(r.queryByText(/^Paid/)).toBeNull();
     r.unmount();
+  });
+
+  it('H7: a pre-sign rejection with a specific mapErr message keeps "<message>. Nothing was signed and no funds were sent."', async () => {
+    const cases: Array<[Error, string]> = [
+      [Object.assign(new Error('simulation failed'), {logs: ['InsufficientFunds']}), 'Not enough SOL. Nothing was signed and no funds were sent.'],
+      [Object.assign(new Error('simulation failed'), {logs: ['AccountNotFound']}), 'Invalid recipient address. Nothing was signed and no funds were sent.'],
+    ];
+    for (const [e, sub] of cases) {
+      mockSubmitSol.mockRejectedValueOnce(e);
+      const r = show();
+      await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+      expect(r.getByText(sub)).toBeTruthy();
+      expect(r.queryByText(/could not be prepared/)).toBeNull();
+      expect(r.queryByText('simulation failed')).toBeNull();
+      r.unmount();
+    }
   });
 
   it('H4: success still says "Paid …" (and "You received"), never "You pay"', async () => {

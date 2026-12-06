@@ -59,6 +59,7 @@ import {
   BUY_EXPIRED,
   BUY_UNREACHABLE_SUB,
   BUY_PRE_SIGN_NETWORK,
+  BUY_PRE_SIGN_FAILED,
   buyPreSignFailed,
   BUY_LEFT_NOT_REBOUGHT,
   BUY_EARLIER_OPEN_TITLE,
@@ -512,7 +513,14 @@ export function PresaleBuyStatusScreen({
         // Only a plain rejection reaches here (a maybe-sent one is watched above). Before onSigned nothing was
         // signed; after it (onSigned threw: the registry could not be written) a signature exists, unsent.
         if (!reached.signed) {
-          fail(isNetworkFailure(e) ? BUY_PRE_SIGN_NETWORK : buyPreSignFailed(mapErr(e)));
+          const friendly = mapErr(e);
+          fail(
+            isNetworkFailure(e)
+              ? BUY_PRE_SIGN_NETWORK
+              : friendly === ERROR_CODES.TX_SEND_FAILED.message
+                ? BUY_PRE_SIGN_FAILED
+                : buyPreSignFailed(friendly),
+          );
           return;
         }
         fail(e instanceof Error ? e.message : 'Transaction failed');
