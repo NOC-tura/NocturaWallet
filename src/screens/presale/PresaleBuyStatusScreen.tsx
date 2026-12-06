@@ -20,7 +20,8 @@ import {ERROR_CODES} from '../../constants/errors';
 import {useWalletStore} from '../../store/zustand/walletStore';
 import {usePresaleStore} from '../../store/zustand/presaleStore';
 import {useResolvedPrices} from '../../hooks/useResolvedPrices';
-import {refreshAfterLandedBuy} from '../../hooks/usePresaleSync';
+import {highestSlot, refreshAfterLandedBuy} from '../../hooks/usePresaleSync';
+import {forceFreshSync} from '../../modules/backgroundSync/backgroundSyncModule';
 import {PRESALE_STAGE_PRICES} from '../../constants/presale';
 import {maybeSentOf, type LandedLookup} from '../../modules/solana/landedSignature';
 import {withTimeout} from '../../modules/solana/withTimeout';
@@ -316,7 +317,7 @@ export function PresaleBuyStatusScreen({
       // fallback for an entry that was dropped as expired by a node that was behind.
       recordLandedBuy(sig, records.current.get(sig));
       records.current.delete(sig);
-      refreshAfterLandedBuy(queryClient);
+      refreshAfterLandedBuy(queryClient, landedSlot);
       setSignature(sig);
       setSlot(landedSlot);
       setStage('success');
@@ -388,7 +389,7 @@ export function PresaleBuyStatusScreen({
         return;
       }
       if (earlier.landed.length > 0) {
-        refreshAfterLandedBuy(queryClient);
+        refreshAfterLandedBuy(queryClient, highestSlot(earlier.landed));
         setEarlierSignature(earlier.landed[0].signature);
         fail(BUY_EARLIER_ARRIVED, {title: BUY_EARLIER_ARRIVED_TITLE, retry: false});
         return;
@@ -575,7 +576,9 @@ export function PresaleBuyStatusScreen({
             // A landed-but-failed tx has BOTH confirmationStatus AND err — check
             // err FIRST so an on-chain failure is never reported as success.
             if (r?.value?.err) {
-              dropOpenBuys([sig]); // it landed and failed: it moved nothing and cannot land again
+              dropOpenBuys([sig]); // it landed and failed: it moved nothing but the fee, and cannot land again
+              // review M4: the fee did leave the account — read the SOL balance again, from that slot on
+              forceFreshSync(r.value.slot ?? null).catch(() => undefined);
               // a left screen never signs again (final review M7): no Retry that could only refuse
               fail(mapErr(r.value.err), {retry: !signingStopped.current});
               return;

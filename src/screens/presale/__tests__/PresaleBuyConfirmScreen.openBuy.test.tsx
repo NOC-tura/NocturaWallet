@@ -7,8 +7,8 @@ import {render, waitFor, fireEvent, act} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
 import {QueryClient, QueryClientProvider, useQuery} from '@tanstack/react-query';
 
-const mockFreshSync = jest.fn(async () => ({success: true, partial: false, timestamp: 0}));
-jest.mock('../../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: () => mockFreshSync()}));
+const mockFreshSync = jest.fn<Promise<unknown>, [number | null]>(async () => ({success: true, partial: false, timestamp: 0}));
+jest.mock('../../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: (slot: number | null) => mockFreshSync(slot)}));
 jest.mock('../../../modules/solana/withTimeout', () => {
   const actual = jest.requireActual('../../../modules/solana/withTimeout') as typeof import('../../../modules/solana/withTimeout');
   return {...actual, withTimeout: <T,>(p: Promise<T>, ms: number, label?: string) => actual.withTimeout(p, Math.min(ms, 300), label)};
@@ -223,6 +223,7 @@ describe('final review fixes', () => {
     fireEvent.press(r.getByTestId('presale-confirm-buy'));
     await waitFor(() => expect(r.getByText('An earlier purchase has arrived')).toBeTruthy());
     expect(mockFreshSync).toHaveBeenCalledTimes(1); // the main SOL balance is read again too
+    expect(mockFreshSync).toHaveBeenCalledWith(3); // … from the landed slot on
     await act(async () => answerFirstAllocation('BEFORE')); // the pre-buy answer arrives late
     await waitFor(() => expect(mockAllocation).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(queryClient.getQueryData(['presaleAllocation', BUYER])).toBe('AFTER'));

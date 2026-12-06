@@ -37,15 +37,25 @@ async function resolveAllocation(
  *   a bare invalidation (TanStack joins it and its success clears isInvalidated, so the pre-buy figure is kept
  *   as fresh) — cancel it first, then read again.
  * - The main account's SOL (phone check 2026-12-06: after a buy the dashboard and the presale screen still
- *   showed the pre-buy "Available" until the next 60 s sync). forceFreshSync, not forceSync: a sync already
- *   running may have read the balance before the buy landed, and joining it would keep that figure as current.
+ *   showed the pre-buy "Available" until the next 60 s sync). forceFreshSync with the landed slot, not
+ *   forceSync: a sync already running may have read the balance before the buy landed, and a node behind
+ *   that slot answers with the old balance — either would keep the pre-buy figure as current.
  */
-export function refreshAfterLandedBuy(queryClient: QueryClient): void {
+export function refreshAfterLandedBuy(queryClient: QueryClient, landedSlot: number | null): void {
   queryClient
     .cancelQueries({queryKey: ['presaleAllocation']})
     .then(() => queryClient.invalidateQueries({queryKey: ['presaleAllocation']}))
     .catch(() => undefined);
-  forceFreshSync().catch(() => undefined);
+  forceFreshSync(landedSlot).catch(() => undefined);
+}
+
+/** The highest known slot of landed buys — the floor a balance read must reach to include all of them. */
+export function highestSlot(landed: ReadonlyArray<{slot: number | null}>): number | null {
+  let max: number | null = null;
+  for (const b of landed) {
+    if (b.slot !== null && (max === null || b.slot > max)) max = b.slot;
+  }
+  return max;
 }
 
 /**
@@ -99,7 +109,7 @@ export function usePresaleSync(): {isPaused: boolean} {
     }
     void settleOpenBuys(address).then(settled => {
       if (settled.landed.length > 0) {
-        refreshAfterLandedBuy(queryClient);
+        refreshAfterLandedBuy(queryClient, highestSlot(settled.landed));
       }
     });
   }, [presale, address, queryClient]);

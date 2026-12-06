@@ -10,8 +10,8 @@ const mockStats = jest.fn(async () => ({displayStage: 1, pricePerNocUsd: 0.01, s
 const mockAlloc = jest.fn(async () => ({tokensPurchasedBase: '0', referralBonusBase: '0'}));
 const mockOnChain = jest.fn(async (): Promise<{exists: boolean; totalTokensBase?: string}> => ({exists: false}));
 const mockTge = jest.fn(async () => 0);
-const mockFreshSync = jest.fn(async () => ({success: true, partial: false, timestamp: 0}));
-jest.mock('../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: () => mockFreshSync()}));
+const mockFreshSync = jest.fn<Promise<unknown>, [number | null]>(async () => ({success: true, partial: false, timestamp: 0}));
+jest.mock('../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: (slot: number | null) => mockFreshSync(slot)}));
 jest.mock('../../modules/presale/presaleModule', () => ({
   fetchPresaleStats: () => mockStats(),
   fetchUserAllocation: () => mockAlloc(),
@@ -37,7 +37,7 @@ const ADDRESS = '7iQkaB129HR4mWZ8tNxF6jqLK3sP8eM2vRgCd4Y7abcd'; // the mocked wa
 let mockPresale = false;
 jest.mock('../../constants/chain', () => ({isPresaleEnabled: () => mockPresale}));
 
-import {usePresaleSync} from '../usePresaleSync';
+import {highestSlot, usePresaleSync} from '../usePresaleSync';
 
 function Probe() {
   usePresaleSync();
@@ -115,12 +115,13 @@ describe('presale-buy-resend (ruling O5): open buys are settled once when the da
   it('5h: the settle finds that the buy landed → the allocation is read again', async () => {
     mockPresale = true;
     mockListOpen.mockImplementation(() => [{signature: 'A'}]);
-    mockSettle.mockImplementation(async () => ({landed: [{signature: 'A'}], open: []}));
+    mockSettle.mockImplementation(async () => ({landed: [{signature: 'A', slot: 7}], open: []}));
     const qc = new QueryClient({defaultOptions: {queries: {retry: false}}});
     const r = render(view(qc));
     await waitFor(() => expect(mockSettle).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockOnChain.mock.calls.length).toBeGreaterThanOrEqual(2));
     expect(mockFreshSync).toHaveBeenCalledTimes(1); // the main SOL balance is read again too
+    expect(mockFreshSync).toHaveBeenCalledWith(7); // … from the landed slot on
     r.unmount();
   });
 
@@ -160,5 +161,13 @@ describe('presale-buy-resend (ruling O5): open buys are settled once when the da
     expect(mockListOpen).not.toHaveBeenCalled();
     expect(mockSettle).not.toHaveBeenCalled();
     r.unmount();
+  });
+});
+
+describe('highestSlot', () => {
+  it('the highest known slot; unknown slots are skipped; none known → null', () => {
+    expect(highestSlot([{slot: 3}, {slot: null}, {slot: 9}, {slot: 5}])).toBe(9);
+    expect(highestSlot([{slot: null}])).toBeNull();
+    expect(highestSlot([])).toBeNull();
   });
 });

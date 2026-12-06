@@ -8,8 +8,8 @@ import {render, waitFor, fireEvent, act} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
 import {QueryClient, QueryClientProvider, useQuery} from '@tanstack/react-query';
 
-const mockFreshSync = jest.fn(async () => ({success: true, partial: false, timestamp: 0}));
-jest.mock('../../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: () => mockFreshSync()}));
+const mockFreshSync = jest.fn<Promise<unknown>, [number | null]>(async () => ({success: true, partial: false, timestamp: 0}));
+jest.mock('../../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: (slot: number | null) => mockFreshSync(slot)}));
 jest.mock('../../../modules/solana/withTimeout', () => {
   const actual = jest.requireActual('../../../modules/solana/withTimeout') as typeof import('../../../modules/solana/withTimeout');
   return {...actual, withTimeout: <T,>(p: Promise<T>, ms: number, label?: string) => actual.withTimeout(p, Math.min(ms, 300), label)};
@@ -387,6 +387,17 @@ describe('finding 3 — an adopted buy is recorded like a watched one', () => {
     // the entry was dropped at "expired", so the screen records it from what it kept
     expect(mockRecord).toHaveBeenCalledTimes(1);
     expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({txHash: 'P1', buyerAddress: BUYER}));
+    r.unmount();
+  }, 30_000);
+
+  it('M4 (2026-12-06 review): the buy lands and FAILS → the fee left the account: the SOL balance is read again from that slot; the allocation is not', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy());
+    expect(mockFreshSync).toHaveBeenCalledTimes(1);
+    expect(mockFreshSync).toHaveBeenCalledWith(9);
     r.unmount();
   }, 30_000);
 
@@ -1028,8 +1039,9 @@ describe('final review M5 / M7', () => {
     mockHeight.mockResolvedValue(0);
     const {r, alloc, qc, answerFirst} = withAllocation();
     await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
-    // phone check 2026-12-06: the main SOL balance is read again too, by a sync that starts after the landing
+    // phone check 2026-12-06: the main SOL balance is read again too, from the landed slot on
     expect(mockFreshSync).toHaveBeenCalledTimes(1);
+    expect(mockFreshSync).toHaveBeenCalledWith(5);
     await act(async () => answerFirst('BEFORE')); // the pre-buy answer arrives late
     await waitFor(() => expect(alloc).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(qc.getQueryData(['presaleAllocation', BUYER])).toBe('AFTER'));
@@ -1044,6 +1056,7 @@ describe('final review M5 / M7', () => {
     await waitFor(() => expect(r.getByText('An earlier purchase has arrived')).toBeTruthy());
     expect(mockSubmitSol).not.toHaveBeenCalled();
     expect(mockFreshSync).toHaveBeenCalledTimes(1); // the earlier buy spent SOL too
+    expect(mockFreshSync).toHaveBeenCalledWith(3);
     await act(async () => answerFirst('BEFORE'));
     await waitFor(() => expect(alloc).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(qc.getQueryData(['presaleAllocation', BUYER])).toBe('AFTER'));

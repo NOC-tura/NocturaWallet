@@ -18,6 +18,23 @@ export async function getBalance(
   });
 }
 
+/** A read and the slot the node answered it at (`context.slot`). */
+export interface AtSlot<T> {
+  value: T;
+  slot: number;
+}
+
+/**
+ * SOL balance in lamports with the slot it was read at — for a caller that must know the node has seen a
+ * given slot (a presale buy that just landed). Same limiter key as getBalance.
+ */
+export async function getBalanceAtSlot(connection: Connection, publicKey: PublicKey): Promise<AtSlot<bigint>> {
+  return rpcLimiter.execute(`getBalance:${publicKey.toBase58()}`, async () => {
+    const r = await connection.getBalanceAndContext(publicKey);
+    return {value: BigInt(r.value), slot: r.context.slot};
+  });
+}
+
 /**
  * Batch SOL balances for many owners in ONE RPC call (getMultipleAccountsInfo).
  * Returns lamports per input pubkey (0n for a null/missing account). Throws if
@@ -42,10 +59,28 @@ export async function getMultipleBalances(
  * own time limit; `getTokenAccounts` below is the dashboard's read and is unchanged.
  */
 export async function tokenAccountsOf(connection: Connection, owner: PublicKey, programId: PublicKey): Promise<TokenAccount[]> {
+  return (await readTokenAccounts(connection, owner, programId)).accounts;
+}
+
+/** tokenAccountsOf with the slot the node answered at. */
+async function tokenAccountsAtSlotOf(
+  connection: Connection,
+  owner: PublicKey,
+  programId: PublicKey,
+): Promise<AtSlot<TokenAccount[]>> {
+  const r = await readTokenAccounts(connection, owner, programId);
+  return {value: r.accounts, slot: r.context.slot};
+}
+
+async function readTokenAccounts(
+  connection: Connection,
+  owner: PublicKey,
+  programId: PublicKey,
+): Promise<{accounts: TokenAccount[]; context: {slot: number}}> {
   // getParsedTokenAccountsByOwner returns jsonParsed data with typed info,
   // avoiding manual binary decoding of SPL Token account layout.
   const response = await connection.getParsedTokenAccountsByOwner(owner, {programId});
-  return response.value.map(item => {
+  const accounts = response.value.map(item => {
     const info = item.account.data.parsed.info as {
       mint: string;
       owner: string;
@@ -59,6 +94,7 @@ export async function tokenAccountsOf(connection: Connection, owner: PublicKey, 
       address: item.pubkey.toBase58(),
     };
   });
+  return {accounts, context: response.context};
 }
 
 /**
@@ -70,6 +106,13 @@ export async function getTokenAccounts(
   owner: PublicKey,
 ): Promise<TokenAccount[]> {
   return rpcLimiter.execute(`getTokenAccounts:${owner.toBase58()}`, () => tokenAccountsOf(connection, owner, TOKEN_PROGRAM_ID));
+}
+
+/** getTokenAccounts with the slot the node answered at. Same limiter key. */
+export async function getTokenAccountsAtSlot(connection: Connection, owner: PublicKey): Promise<AtSlot<TokenAccount[]>> {
+  return rpcLimiter.execute(`getTokenAccounts:${owner.toBase58()}`, () =>
+    tokenAccountsAtSlotOf(connection, owner, TOKEN_PROGRAM_ID),
+  );
 }
 
 export interface AccountInfoSummary {
