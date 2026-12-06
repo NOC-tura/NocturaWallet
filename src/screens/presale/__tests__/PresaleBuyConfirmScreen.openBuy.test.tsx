@@ -7,6 +7,8 @@ import {render, waitFor, fireEvent, act} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
 import {QueryClient, QueryClientProvider, useQuery} from '@tanstack/react-query';
 
+const mockFreshSync = jest.fn(async () => ({success: true, partial: false, timestamp: 0}));
+jest.mock('../../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: () => mockFreshSync()}));
 jest.mock('../../../modules/solana/withTimeout', () => {
   const actual = jest.requireActual('../../../modules/solana/withTimeout') as typeof import('../../../modules/solana/withTimeout');
   return {...actual, withTimeout: <T,>(p: Promise<T>, ms: number, label?: string) => actual.withTimeout(p, Math.min(ms, 300), label)};
@@ -72,6 +74,7 @@ const ready = async (r: ReturnType<typeof show>) => waitFor(() => expect(r.getBy
 afterEach(() => resetUnregisteredSignsForTests());
 
 beforeEach(() => {
+  mockFreshSync.mockClear();
   mockStatus.mockReset();
   mockHeight.mockReset();
   mockAuth.mockClear();
@@ -219,6 +222,7 @@ describe('final review fixes', () => {
     expect(mockAllocation).toHaveBeenCalledTimes(1); // the first read, still pending
     fireEvent.press(r.getByTestId('presale-confirm-buy'));
     await waitFor(() => expect(r.getByText('An earlier purchase has arrived')).toBeTruthy());
+    expect(mockFreshSync).toHaveBeenCalledTimes(1); // the main SOL balance is read again too
     await act(async () => answerFirstAllocation('BEFORE')); // the pre-buy answer arrives late
     await waitFor(() => expect(mockAllocation).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(queryClient.getQueryData(['presaleAllocation', BUYER])).toBe('AFTER'));
@@ -235,6 +239,7 @@ describe('final review fixes', () => {
     await act(async () => answerFirstAllocation('BEFORE'));
     await new Promise(res => setTimeout(res, 50));
     expect(mockAllocation).toHaveBeenCalledTimes(1);
+    expect(mockFreshSync).not.toHaveBeenCalled(); // nothing landed: no balance re-read either
   });
 
   const heldSettle = () => {

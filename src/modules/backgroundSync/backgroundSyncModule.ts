@@ -47,6 +47,25 @@ export function forceSync(): Promise<SyncResult> {
   return entry.promise;
 }
 
+/**
+ * A sync that STARTS after this call — for a caller that knows the chain has just changed (a presale buy
+ * landed). A plain forceSync during a running read would join it, and that read may have been answered
+ * before the change: its figure would be written under a fresh lastSyncedAt and shown as current. So a
+ * read in flight for this wallet is waited out (its outcome ignored), then forceSync runs — which starts a
+ * read, or joins one that began after the in-flight one settled, i.e. after this call.
+ */
+export function forceFreshSync(): Promise<SyncResult> {
+  const publicKey = useWalletStore.getState().publicKey;
+  const running = inFlight;
+  if (publicKey && running && running.publicKey === publicKey) {
+    return running.promise.then(
+      () => forceSync(),
+      () => forceSync(),
+    );
+  }
+  return forceSync();
+}
+
 async function runSync(publicKey: string): Promise<SyncResult> {
 
   // Fix round 1 / 2: the wallet this sync belongs to. A wipe or import while the reads are in flight must

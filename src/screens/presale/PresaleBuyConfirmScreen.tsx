@@ -16,7 +16,7 @@ import {Text, Button, Card} from '../../components/ui';
 import {useWalletStore} from '../../store/zustand/walletStore';
 import {usePresaleStore} from '../../store/zustand/presaleStore';
 import {useResolvedPrices} from '../../hooks/useResolvedPrices';
-import {refreshPresaleAllocation} from '../../hooks/usePresaleSync';
+import {refreshAfterLandedBuy} from '../../hooks/usePresaleSync';
 import {awaitUserAuth} from '../../modules/session/pendingAuth';
 import {
   estimateNocForSol,
@@ -266,7 +266,7 @@ export function PresaleBuyConfirmScreen({
       : {landed: [], open: []};
     if (settled.landed.length > 0) {
       // final review I1: the notice below sends the user to the allocation — it must not be the pre-buy figure
-      refreshPresaleAllocation(queryClient);
+      refreshAfterLandedBuy(queryClient);
     }
     // a buy registered during the await is in neither the settle result nor the marker: re-read the registry
     const registered = publicKey != null ? listOpenBuys(publicKey) : [];

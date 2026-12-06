@@ -8,6 +8,8 @@ import {render, waitFor, fireEvent, act} from '@testing-library/react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
 import {QueryClient, QueryClientProvider, useQuery} from '@tanstack/react-query';
 
+const mockFreshSync = jest.fn(async () => ({success: true, partial: false, timestamp: 0}));
+jest.mock('../../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: () => mockFreshSync()}));
 jest.mock('../../../modules/solana/withTimeout', () => {
   const actual = jest.requireActual('../../../modules/solana/withTimeout') as typeof import('../../../modules/solana/withTimeout');
   return {...actual, withTimeout: <T,>(p: Promise<T>, ms: number, label?: string) => actual.withTimeout(p, Math.min(ms, 300), label)};
@@ -117,6 +119,7 @@ const show = (paymentToken: 'SOL' | 'USDC' = 'SOL') => {
 };
 
 beforeEach(() => {
+  mockFreshSync.mockClear();
   mockSubmitSol.mockReset();
   mockSubmitStable.mockReset();
   mockStatus.mockReset();
@@ -1025,6 +1028,8 @@ describe('final review M5 / M7', () => {
     mockHeight.mockResolvedValue(0);
     const {r, alloc, qc, answerFirst} = withAllocation();
     await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    // phone check 2026-12-06: the main SOL balance is read again too, by a sync that starts after the landing
+    expect(mockFreshSync).toHaveBeenCalledTimes(1);
     await act(async () => answerFirst('BEFORE')); // the pre-buy answer arrives late
     await waitFor(() => expect(alloc).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(qc.getQueryData(['presaleAllocation', BUYER])).toBe('AFTER'));
@@ -1038,6 +1043,7 @@ describe('final review M5 / M7', () => {
     const {r, alloc, qc, answerFirst} = withAllocation();
     await waitFor(() => expect(r.getByText('An earlier purchase has arrived')).toBeTruthy());
     expect(mockSubmitSol).not.toHaveBeenCalled();
+    expect(mockFreshSync).toHaveBeenCalledTimes(1); // the earlier buy spent SOL too
     await act(async () => answerFirst('BEFORE'));
     await waitFor(() => expect(alloc).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(qc.getQueryData(['presaleAllocation', BUYER])).toBe('AFTER'));

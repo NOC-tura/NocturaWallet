@@ -10,6 +10,8 @@ const mockStats = jest.fn(async () => ({displayStage: 1, pricePerNocUsd: 0.01, s
 const mockAlloc = jest.fn(async () => ({tokensPurchasedBase: '0', referralBonusBase: '0'}));
 const mockOnChain = jest.fn(async (): Promise<{exists: boolean; totalTokensBase?: string}> => ({exists: false}));
 const mockTge = jest.fn(async () => 0);
+const mockFreshSync = jest.fn(async () => ({success: true, partial: false, timestamp: 0}));
+jest.mock('../../modules/backgroundSync/backgroundSyncModule', () => ({forceFreshSync: () => mockFreshSync()}));
 jest.mock('../../modules/presale/presaleModule', () => ({
   fetchPresaleStats: () => mockStats(),
   fetchUserAllocation: () => mockAlloc(),
@@ -106,6 +108,7 @@ describe('presale-buy-resend (ruling O5): open buys are settled once when the da
     await new Promise(res => setTimeout(res, 50));
     expect(mockSettle).toHaveBeenCalledTimes(1); // once per mount — a settle on every render would be 2+
     expect(mockOnChain).toHaveBeenCalledTimes(1); // nothing landed → the allocation is not read again
+    expect(mockFreshSync).not.toHaveBeenCalled(); // … nor the balance
     r.unmount();
   });
 
@@ -117,6 +120,7 @@ describe('presale-buy-resend (ruling O5): open buys are settled once when the da
     const r = render(view(qc));
     await waitFor(() => expect(mockSettle).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockOnChain.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(mockFreshSync).toHaveBeenCalledTimes(1); // the main SOL balance is read again too
     r.unmount();
   });
 

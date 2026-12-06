@@ -7,6 +7,7 @@ import {listOpenBuys, settleOpenBuys} from '../modules/presale/openBuys';
 import {usePresaleStore} from '../store/zustand/presaleStore';
 import {useWalletStore} from '../store/zustand/walletStore';
 import {isPresaleEnabled} from '../constants/chain';
+import {forceFreshSync} from '../modules/backgroundSync/backgroundSyncModule';
 
 /**
  * Resolve the user's presale allocation, preferring the AUTHORITATIVE on-chain
@@ -30,16 +31,21 @@ async function resolveAllocation(
 }
 
 /**
- * Read the presale allocation again — every wallet's, from the chain — after a buy has landed. THE one way to
- * do it (final review I1/M5): a read still in flight would swallow a bare invalidation (TanStack joins it and
- * its success clears isInvalidated, so the pre-buy figure is kept as fresh) — cancel it first, then read again.
- * Never throws.
+ * Read again everything a landed presale buy changed. THE one way to do it, called wherever this device learns
+ * that a buy landed (the status screen, the confirm screen's notice, the dashboard's settle). Never throws.
+ * - The allocation, every wallet's, from the chain (final review I1/M5): a read still in flight would swallow
+ *   a bare invalidation (TanStack joins it and its success clears isInvalidated, so the pre-buy figure is kept
+ *   as fresh) — cancel it first, then read again.
+ * - The main account's SOL (phone check 2026-12-06: after a buy the dashboard and the presale screen still
+ *   showed the pre-buy "Available" until the next 60 s sync). forceFreshSync, not forceSync: a sync already
+ *   running may have read the balance before the buy landed, and joining it would keep that figure as current.
  */
-export function refreshPresaleAllocation(queryClient: QueryClient): void {
+export function refreshAfterLandedBuy(queryClient: QueryClient): void {
   queryClient
     .cancelQueries({queryKey: ['presaleAllocation']})
     .then(() => queryClient.invalidateQueries({queryKey: ['presaleAllocation']}))
     .catch(() => undefined);
+  forceFreshSync().catch(() => undefined);
 }
 
 /**
@@ -93,7 +99,7 @@ export function usePresaleSync(): {isPaused: boolean} {
     }
     void settleOpenBuys(address).then(settled => {
       if (settled.landed.length > 0) {
-        refreshPresaleAllocation(queryClient);
+        refreshAfterLandedBuy(queryClient);
       }
     });
   }, [presale, address, queryClient]);
