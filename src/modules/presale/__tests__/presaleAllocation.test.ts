@@ -33,5 +33,11 @@ describe('presaleAllocationDisplay', () => {
     expect(presaleAllocationDisplay({tokensPurchased: '82544970019', referralBonusTokens: '0'}).nocText).toBe('82.54');
     expect(presaleAllocationDisplay({tokensPurchased: '82549999999', referralBonusTokens: '0'}).nocText).toBe('82.54');
     expect(presaleAllocationDisplay({tokensPurchased: '10000000', referralBonusTokens: '0'}).nocText).toBe('0.01');
+    // no carry into the whole part: 1.999… is 1.99, never 2
+    expect(presaleAllocationDisplay({tokensPurchased: '1999999999', referralBonusTokens: '0'}).nocText).toBe('1.99');
+    // the cut is on the SUM: 0.006 + 0.006 = 0.012 → 0.01
+    expect(presaleAllocationDisplay({tokensPurchased: '6000000', referralBonusTokens: '6000000'}).nocText).toBe('0.01');
+    // beyond Number's exact range: still exact (bigint)
+    expect(presaleAllocationDisplay({tokensPurchased: '123456789012345678999', referralBonusTokens: '0'}).nocText).toBe('123,456,789,012.34');
   });
 });
