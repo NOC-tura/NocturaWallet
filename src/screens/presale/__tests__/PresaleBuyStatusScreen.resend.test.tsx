@@ -1073,6 +1073,7 @@ describe('honesty fix (2026-12-06): "You pay" until success; a pre-sign failure 
     const r = show();
     await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
     expect(r.getByText(NETWORK_SUB)).toBeTruthy();
+    expect(r.queryByText(/Nothing new was signed/)).toBeNull(); // the first attempt: the full sentence
     expect(r.queryByText(RAW_NETWORK)).toBeNull();
     expect(r.queryByText(/E6a21aSv/)).toBeNull();
     expect(r.getByText(/^You pay 1(\.0+)? SOL/)).toBeTruthy();
@@ -1081,12 +1082,11 @@ describe('honesty fix (2026-12-06): "You pay" until success; a pre-sign failure 
     r.unmount();
   });
 
-  it('H2: every network form counts — "fetch failed", "timed out", "timeout" (any case) and withTimeout\'s own TimeoutError', async () => {
+  it('H2: every network form counts — "fetch failed" (any case), withTimeout\'s own TimeoutError, and an error NAMED TimeoutError', async () => {
     const errors = [
-      new Error('TypeError: fetch failed'),
-      new Error('Request TIMED OUT'),
-      new Error('ETIMEDOUT: connect Timeout'),
+      new Error('TypeError: FETCH FAILED'),
       new TimeoutError('presale referrer read timed out after 8000ms'),
+      Object.assign(new Error('blockhash read: no answer'), {name: 'TimeoutError'}),
     ];
     for (const e of errors) {
       mockSubmitSol.mockRejectedValueOnce(e);
@@ -1111,20 +1111,101 @@ describe('honesty fix (2026-12-06): "You pay" until success; a pre-sign failure 
     r.unmount();
   });
 
-  it('H7: a pre-sign rejection with a specific mapErr message keeps "<message>. Nothing was signed and no funds were sent."', async () => {
+  it('H7: only insufficient SOL keeps its specific message ("Not enough SOL. Nothing was signed…"); AccountNotFound is the generic "could not be prepared"', async () => {
     const cases: Array<[Error, string]> = [
       [Object.assign(new Error('simulation failed'), {logs: ['InsufficientFunds']}), 'Not enough SOL. Nothing was signed and no funds were sent.'],
-      [Object.assign(new Error('simulation failed'), {logs: ['AccountNotFound']}), 'Invalid recipient address. Nothing was signed and no funds were sent.'],
+      [Object.assign(new Error('simulation failed'), {logs: ['AccountNotFound']}), 'The purchase could not be prepared. Nothing was signed and no funds were sent.'],
     ];
     for (const [e, sub] of cases) {
       mockSubmitSol.mockRejectedValueOnce(e);
       const r = show();
       await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
       expect(r.getByText(sub)).toBeTruthy();
-      expect(r.queryByText(/could not be prepared/)).toBeNull();
+      expect(r.queryByText(/Invalid recipient address/)).toBeNull();
       expect(r.queryByText('simulation failed')).toBeNull();
       r.unmount();
     }
+  });
+
+  it('H8 (M1): a non-network error whose message says "timeout" (a biometric prompt) gets the generic copy, not "Could not reach the network"', async () => {
+    mockSubmitSol.mockRejectedValueOnce(new Error('Biometric prompt timeout'));
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    expect(r.getByText('The purchase could not be prepared. Nothing was signed and no funds were sent.')).toBeTruthy();
+    expect(r.queryByText(NETWORK_SUB)).toBeNull();
+    r.unmount();
+  });
+
+  it('H9 (I1, the review probe): signed → landed failed → Retry → pre-sign reject → "Nothing new was signed.", and no earlier Tx hash or Solscan link', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1SIGNATURE', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByTestId('presale-status-retry')).toBeTruthy());
+    // the positive control: the landed-failed attempt shows its own hash and link
+    expect(r.getByText('Tx hash')).toBeTruthy();
+    expect(r.getByTestId('presale-status-solscan')).toBeTruthy();
+    mockSubmitSol.mockRejectedValueOnce(new Error(RAW_NETWORK));
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText('Could not reach the network. Nothing new was signed.')).toBeTruthy());
+    expect(r.getByText('Purchase failed')).toBeTruthy();
+    expect(r.queryByText(/Nothing was signed/)).toBeNull();
+    expect(r.queryByText('Tx hash')).toBeNull();
+    expect(r.queryByText('Slot')).toBeNull();
+    expect(r.queryByTestId('presale-status-solscan')).toBeNull();
+    expect(r.queryByText(RAW_NETWORK)).toBeNull();
+    // and a generic pre-sign failure on the next Retry
+    mockSubmitSol.mockRejectedValueOnce(new Error('keychain cancelled'));
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText('The purchase could not be prepared. Nothing new was signed.')).toBeTruthy());
+    expect(r.queryByText(/Nothing was signed/)).toBeNull();
+    r.unmount();
+  });
+
+  it('H10 (I1 control): a Retry after a first attempt that failed pre-sign (nothing ever signed) keeps the full "Nothing was signed and no funds were sent."', async () => {
+    mockSubmitSol.mockRejectedValueOnce(new Error('keychain cancelled')).mockRejectedValueOnce(new Error(RAW_NETWORK));
+    const r = show();
+    await waitFor(() => expect(r.getByText('The purchase could not be prepared. Nothing was signed and no funds were sent.')).toBeTruthy());
+    fireEvent.press(r.getByTestId('presale-status-retry'));
+    await waitFor(() => expect(r.getByText(NETWORK_SUB)).toBeTruthy());
+    expect(r.queryByText(/Nothing new was signed/)).toBeNull();
+    expect(mockSubmitSol).toHaveBeenCalledTimes(2);
+    r.unmount();
+  });
+
+  it('H11 (I2): a rejection JSON.stringify cannot handle (undefined, a BigInt) never traps the screen — "Purchase failed" with Retry and Done', async () => {
+    const rejections: unknown[] = [undefined, {lamports: 5n}, Object.assign(new Error('Network request failed'), {lamports: 5n})];
+    const subs = [
+      'The purchase could not be prepared. Nothing was signed and no funds were sent.',
+      'The purchase could not be prepared. Nothing was signed and no funds were sent.',
+      NETWORK_SUB,
+    ];
+    for (let k = 0; k < rejections.length; k++) {
+      mockSubmitSol.mockImplementationOnce(async () => {
+        throw rejections[k];
+      });
+      const r = show();
+      await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+      expect(r.getByText(subs[k])).toBeTruthy();
+      expect(r.getByTestId('presale-status-retry')).toBeTruthy();
+      expect(r.getByTestId('presale-status-done')).toBeTruthy();
+      r.unmount();
+    }
+  });
+
+  it('H12 (M3): "Order pending" and "Taking longer than usual" say "You pay", never "Paid"', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Order pending')).toBeTruthy());
+    expect(r.getByText(/^You pay /)).toBeTruthy();
+    expect(r.queryByText(/^Paid/)).toBeNull();
+    jumpClock(91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    expect(r.getByText(/^You pay /)).toBeTruthy();
+    expect(r.queryByText(/^Paid/)).toBeNull();
+    r.unmount();
   });
 
   it('H4: success still says "Paid …" (and "You received"), never "You pay"', async () => {
@@ -1169,6 +1250,7 @@ describe('honesty fix (2026-12-06): "You pay" until success; a pre-sign failure 
     const r = show();
     await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
     setSpy.mockRestore();
+    expect(r.getByText('storage timeout')).toBeTruthy(); // the raw error stays where a signature exists
     expect(r.queryByText(/Nothing was signed/)).toBeNull();
     expect(r.queryByText(NETWORK_SUB)).toBeNull();
     r.unmount();

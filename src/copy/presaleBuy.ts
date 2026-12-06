@@ -26,14 +26,31 @@ export const BUY_MAYBE_SENT_SUB = 'The connection failed while sending. The netw
 export const BUY_MAYBE_SENT_EXPIRED = 'It did not reach the network in time and can no longer arrive. No funds were sent. Tap Retry to buy again.';
 export const BUY_EXPIRED = "Transaction expired — the network didn't include it in time. No funds were sent. Tap Retry.";
 
-/** the signer rejected before onSigned (its pre-sign reads, the keychain) — no signature exists */
+/**
+ * The signer rejected before onSigned (its pre-sign reads, the keychain) — this attempt has no signature.
+ * First attempt of the screen: "… Nothing was signed and no funds were sent." On a Retry after an attempt that
+ * WAS signed, the earlier one may have cost a fee or landed, so only: "… Nothing new was signed."
+ */
 export const BUY_NOTHING_SIGNED = 'Nothing was signed and no funds were sent.';
-export const BUY_PRE_SIGN_NETWORK = `Could not reach the network. ${BUY_NOTHING_SIGNED}`;
-/** a pre-sign rejection that maps only to the generic TX_SEND_FAILED */
-export const BUY_PRE_SIGN_FAILED = `The purchase could not be prepared. ${BUY_NOTHING_SIGNED}`;
-/** a pre-sign rejection with a specific mapErr message, ended with a period, then BUY_NOTHING_SIGNED */
-export const buyPreSignFailed = (friendly: string): string =>
-  `${/[.!?…]$/.test(friendly) ? friendly : `${friendly}.`} ${BUY_NOTHING_SIGNED}`;
+export const BUY_NOTHING_NEW_SIGNED = 'Nothing new was signed.';
+/** network failure (a bounded read timed out, fetch failed) */
+export const BUY_PRE_SIGN_NETWORK_LEAD = 'Could not reach the network.';
+/** any other pre-sign failure */
+export const BUY_PRE_SIGN_PREPARE_LEAD = 'The purchase could not be prepared.';
+/** the one specific cause kept (ERROR_CODES.INSUFFICIENT_SOL.message + a period) */
+export const BUY_PRE_SIGN_INSUFFICIENT_SOL_LEAD = 'Not enough SOL.';
+export const BUY_PRE_SIGN_NETWORK = `${BUY_PRE_SIGN_NETWORK_LEAD} ${BUY_NOTHING_SIGNED}`;
+export const BUY_PRE_SIGN_FAILED = `${BUY_PRE_SIGN_PREPARE_LEAD} ${BUY_NOTHING_SIGNED}`;
+export const BUY_RETRY_PRE_SIGN_NETWORK = `${BUY_PRE_SIGN_NETWORK_LEAD} ${BUY_NOTHING_NEW_SIGNED}`;
+export const BUY_RETRY_PRE_SIGN_FAILED = `${BUY_PRE_SIGN_PREPARE_LEAD} ${BUY_NOTHING_NEW_SIGNED}`;
+export type PreSignCause = 'network' | 'prepare' | 'insufficientSol';
+const PRE_SIGN_LEAD: Record<PreSignCause, string> = {
+  network: BUY_PRE_SIGN_NETWORK_LEAD,
+  prepare: BUY_PRE_SIGN_PREPARE_LEAD,
+  insufficientSol: BUY_PRE_SIGN_INSUFFICIENT_SOL_LEAD,
+};
+export const buyPreSignFailed = (cause: PreSignCause, earlierAttemptSigned: boolean): string =>
+  `${PRE_SIGN_LEAD[cause]} ${earlierAttemptSigned ? BUY_NOTHING_NEW_SIGNED : BUY_NOTHING_SIGNED}`;
 
 /** what the user can do when the app cannot tell */
 export const BUY_CHECK_LATER = 'Wait a few minutes, then check your allocation on the Presale screen before buying again.';

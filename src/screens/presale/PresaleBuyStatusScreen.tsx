@@ -58,8 +58,6 @@ import {
   BUY_MAYBE_SENT_EXPIRED,
   BUY_EXPIRED,
   BUY_UNREACHABLE_SUB,
-  BUY_PRE_SIGN_NETWORK,
-  BUY_PRE_SIGN_FAILED,
   buyPreSignFailed,
   BUY_LEFT_NOT_REBOUGHT,
   BUY_EARLIER_OPEN_TITLE,
@@ -157,8 +155,15 @@ export interface PresaleBuyStatusScreenProps {
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
+/** total: never throws (undefined, BigInt and circular values fall back to TX_SEND_FAILED) */
 function mapErr(err: unknown): string {
-  const errStr = JSON.stringify(err);
+  let errStr: string | undefined;
+  try {
+    errStr = JSON.stringify(err);
+  } catch {
+    errStr = undefined;
+  }
+  if (typeof errStr !== 'string') return ERROR_CODES.TX_SEND_FAILED.message;
   if (errStr.includes('InsufficientFunds')) {
     return ERROR_CODES.INSUFFICIENT_SOL.message;
   } else if (errStr.includes('AccountNotFound')) {
@@ -167,11 +172,16 @@ function mapErr(err: unknown): string {
   return ERROR_CODES.TX_SEND_FAILED.message;
 }
 
-/** a read that got no answer: RN's fetch, Node's fetch, or a bounded read (withTimeout's TimeoutError: "<label> timed out after <ms>ms") */
+/**
+ * A read that got no answer: a bounded read that timed out (withTimeout's TimeoutError, by its name — every instance carries it), RN's
+ * fetch ("Network request failed") or Node's ("fetch failed"). A bare "timeout" in another error's message (a
+ * biometric prompt, say) is NOT a network failure.
+ */
 function isNetworkFailure(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
+  if (err.name === 'TimeoutError') return true;
   const m = err.message.toLowerCase();
-  return m.includes('network request failed') || m.includes('fetch failed') || m.includes('timed out') || m.includes('timeout');
+  return m.includes('network request failed') || m.includes('fetch failed');
 }
 
 function safeBigInt(v: string): bigint {
@@ -288,6 +298,8 @@ export function PresaleBuyStatusScreen({
    * (a second key in the same flag), Back and Done are all refused.
    */
   const signerUnregistered = useRef(false);
+  /** some attempt of this screen reached onSigned (a signature existed) — a later pre-sign failure says "Nothing new" */
+  const anyAttemptSigned = useRef(false);
   const signerOwner = useRef({}).current;
   const lockSigner = (locked: boolean) => {
     signerUnregistered.current = locked;
@@ -323,6 +335,9 @@ export function PresaleBuyStatusScreen({
       setNotRetryable(false);
       setFailedTitle(null);
       setEarlierSignature(null);
+      // nothing from an earlier attempt may sit on this attempt's card (its Tx hash, slot, Solscan link)
+      setSignature(null);
+      setSlot(null);
 
       // Guard: in stub/test env all required modules may be null — exit gracefully
       if (
@@ -466,6 +481,7 @@ export function PresaleBuyStatusScreen({
           const opts = {
             onSigned: (s: Signed) => {
               reached.signed = true;
+              anyAttemptSigned.current = true;
               register(s);
             },
           };
@@ -512,15 +528,14 @@ export function PresaleBuyStatusScreen({
         if (cancelled) return;
         // Only a plain rejection reaches here (a maybe-sent one is watched above). Before onSigned nothing was
         // signed; after it (onSigned threw: the registry could not be written) a signature exists, unsent.
+        // On a Retry after a signed attempt, "no funds were sent" is not this screen's to say: "Nothing new was signed."
         if (!reached.signed) {
-          const friendly = mapErr(e);
-          fail(
-            isNetworkFailure(e)
-              ? BUY_PRE_SIGN_NETWORK
-              : friendly === ERROR_CODES.TX_SEND_FAILED.message
-                ? BUY_PRE_SIGN_FAILED
-                : buyPreSignFailed(friendly),
-          );
+          const lead = isNetworkFailure(e)
+            ? 'network'
+            : mapErr(e) === ERROR_CODES.INSUFFICIENT_SOL.message
+              ? 'insufficientSol'
+              : 'prepare';
+          fail(buyPreSignFailed(lead, anyAttemptSigned.current));
           return;
         }
         fail(e instanceof Error ? e.message : 'Transaction failed');
