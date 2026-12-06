@@ -58,6 +58,8 @@ import {
   BUY_MAYBE_SENT_EXPIRED,
   BUY_EXPIRED,
   BUY_UNREACHABLE_SUB,
+  BUY_PRE_SIGN_NETWORK,
+  buyPreSignFailed,
   BUY_LEFT_NOT_REBOUGHT,
   BUY_EARLIER_OPEN_TITLE,
   BUY_EARLIER_OPEN,
@@ -162,6 +164,13 @@ function mapErr(err: unknown): string {
     return ERROR_CODES.INVALID_ADDRESS.message;
   }
   return ERROR_CODES.TX_SEND_FAILED.message;
+}
+
+/** a read that got no answer: RN's fetch, Node's fetch, or a bounded read (withTimeout's TimeoutError: "<label> timed out after <ms>ms") */
+function isNetworkFailure(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const m = err.message.toLowerCase();
+  return m.includes('network request failed') || m.includes('fetch failed') || m.includes('timed out') || m.includes('timeout');
 }
 
 function safeBigInt(v: string): bigint {
@@ -399,6 +408,8 @@ export function PresaleBuyStatusScreen({
       // an object field, not a `let`: it is assigned only inside callbacks, and TypeScript would keep a `let`
       // narrowed to 'sending' in this function's body (TS2367 on every later comparison)
       const broadcast: {state: Broadcast} = {state: 'sending'};
+      /** set the moment the signer reports a signed buy (onSigned) — from then on a signature exists */
+      const reached: {signed: boolean} = {signed: false};
       const sign = () =>
         new Promise<SignedBuy>((resolve, reject) => {
           let registered = false;
@@ -451,7 +462,12 @@ export function PresaleBuyStatusScreen({
           submitInFlight.current = true;
           lockSigner(true);
           setSignerRunning(true);
-          const opts = {onSigned: register};
+          const opts = {
+            onSigned: (s: Signed) => {
+              reached.signed = true;
+              register(s);
+            },
+          };
           let signing: ReturnType<typeof SubmitPresaleBuySol>;
           try {
             signing = isSol
@@ -493,6 +509,12 @@ export function PresaleBuyStatusScreen({
         signed = await sign();
       } catch (e) {
         if (cancelled) return;
+        // Only a plain rejection reaches here (a maybe-sent one is watched above). Before onSigned nothing was
+        // signed; after it (onSigned threw: the registry could not be written) a signature exists, unsent.
+        if (!reached.signed) {
+          fail(isNetworkFailure(e) ? BUY_PRE_SIGN_NETWORK : buyPreSignFailed(mapErr(e)));
+          return;
+        }
         fail(e instanceof Error ? e.message : 'Transaction failed');
         return;
       }
@@ -765,7 +787,7 @@ export function PresaleBuyStatusScreen({
               </Text>
             </View>
             <Text variant="caption" className="text-fg-tertiary">
-              Paid{' '}
+              {stage === 'success' ? 'Paid' : 'You pay'}{' '}
               {isSol
                 ? `${formatSol(solAmount)} SOL${solUsd > 0 ? ` · ~$${formatUsd(usdValue)}` : ''}`
                 : `${formatStable(stableAmount)} ${paymentToken}`}

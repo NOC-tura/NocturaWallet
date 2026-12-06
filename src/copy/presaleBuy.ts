@@ -26,6 +26,13 @@ export const BUY_MAYBE_SENT_SUB = 'The connection failed while sending. The netw
 export const BUY_MAYBE_SENT_EXPIRED = 'It did not reach the network in time and can no longer arrive. No funds were sent. Tap Retry to buy again.';
 export const BUY_EXPIRED = "Transaction expired — the network didn't include it in time. No funds were sent. Tap Retry.";
 
+/** the signer rejected before onSigned (its pre-sign reads, the keychain) — no signature exists */
+export const BUY_NOTHING_SIGNED = 'Nothing was signed and no funds were sent.';
+export const BUY_PRE_SIGN_NETWORK = `Could not reach the network. ${BUY_NOTHING_SIGNED}`;
+/** any other pre-sign rejection: the friendly message, ended with a period, then BUY_NOTHING_SIGNED */
+export const buyPreSignFailed = (friendly: string): string =>
+  `${/[.!?…]$/.test(friendly) ? friendly : `${friendly}.`} ${BUY_NOTHING_SIGNED}`;
+
 /** what the user can do when the app cannot tell */
 export const BUY_CHECK_LATER = 'Wait a few minutes, then check your allocation on the Presale screen before buying again.';
 export const BUY_UNREACHABLE_SUB = `This purchase may still arrive. ${BUY_CHECK_LATER}`;

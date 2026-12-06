@@ -1062,3 +1062,98 @@ describe('final review M5 / M7', () => {
     r.unmount();
   }, 30_000);
 });
+
+describe('honesty fix (2026-12-06): "You pay" until success; a pre-sign failure never shows a raw error', () => {
+  const NETWORK_SUB = 'Could not reach the network. Nothing was signed and no funds were sent.';
+  const RAW_NETWORK = 'failed to get info about account E6a21aSvPHmXUDCwsVhSrzsUFZTws6fogYGhxgYFGtQi: TypeError: Network request failed';
+  const {TimeoutError} = jest.requireActual('../../../modules/solana/withTimeout') as typeof import('../../../modules/solana/withTimeout');
+
+  it('H1: a pre-sign network rejection (the phone\'s airplane-mode error) → the exact network sentence, no raw message, "You pay" not "Paid"', async () => {
+    mockSubmitSol.mockRejectedValueOnce(new Error(RAW_NETWORK));
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    expect(r.getByText(NETWORK_SUB)).toBeTruthy();
+    expect(r.queryByText(RAW_NETWORK)).toBeNull();
+    expect(r.queryByText(/E6a21aSv/)).toBeNull();
+    expect(r.getByText(/^You pay 1(\.0+)? SOL/)).toBeTruthy();
+    expect(r.queryByText(/^Paid/)).toBeNull();
+    expect(listOpenBuys(BUYER)).toEqual([]);
+    r.unmount();
+  });
+
+  it('H2: every network form counts — "fetch failed", "timed out", "timeout" (any case) and withTimeout\'s own TimeoutError', async () => {
+    const errors = [
+      new Error('TypeError: fetch failed'),
+      new Error('Request TIMED OUT'),
+      new Error('ETIMEDOUT: connect Timeout'),
+      new TimeoutError('presale referrer read timed out after 8000ms'),
+    ];
+    for (const e of errors) {
+      mockSubmitSol.mockRejectedValueOnce(e);
+      const r = show();
+      await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+      expect(r.getByText(NETWORK_SUB)).toBeTruthy();
+      expect(r.queryByText(e.message)).toBeNull();
+      r.unmount();
+    }
+  });
+
+  it('H3: a pre-sign non-network rejection → the friendly message, a period, then "Nothing was signed…"; no raw message; "You pay"', async () => {
+    mockSubmitSol.mockRejectedValueOnce(new Error('keychain cancelled'));
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    expect(r.getByText('Transaction failed to send. Nothing was signed and no funds were sent.')).toBeTruthy();
+    expect(r.queryByText('keychain cancelled')).toBeNull();
+    expect(r.queryByText(NETWORK_SUB)).toBeNull();
+    expect(r.getByText(/^You pay /)).toBeTruthy();
+    expect(r.queryByText(/^Paid/)).toBeNull();
+    r.unmount();
+  });
+
+  it('H4: success still says "Paid …" (and "You received"), never "You pay"', async () => {
+    mockSubmitSol.mockImplementationOnce(signs('P1', 1000, null, 'accepted'));
+    mockStatus.mockResolvedValue(confirmed(7));
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase complete')).toBeTruthy());
+    expect(r.getByText(/^Paid 1(\.0+)? SOL/)).toBeTruthy();
+    expect(r.getByText('You received')).toBeTruthy();
+    expect(r.queryByText(/^You pay/)).toBeNull();
+    r.unmount();
+  });
+
+  it('H5: a maybe-sent buy (broadcast failed after signing, even with a network message) never says "Nothing was signed" — checking, then landed-failed', async () => {
+    mockSubmitSol.mockRejectedValueOnce(
+      Object.assign(new SendMaybeSentError('P1', 1000, new Error('Network request failed')), {effectiveReferrerAddress: null}),
+    );
+    mockStatus.mockResolvedValue(NOT_FOUND);
+    mockHeight.mockResolvedValue(0);
+    const r = show();
+    await waitFor(() => expect(r.getByText('May have been sent — checking')).toBeTruthy());
+    expect(r.queryByText(/Nothing was signed/)).toBeNull();
+    expect(r.getByText(/^You pay /)).toBeTruthy();
+    mockStatus.mockResolvedValue(LANDED_FAILED);
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy(), {timeout: 5_000});
+    expect(r.queryByText(/Nothing was signed/)).toBeNull();
+    expect(r.queryByText(NETWORK_SUB)).toBeNull();
+    r.unmount();
+  });
+
+  it('H6: onSigned was called (a signature exists) and the registry write threw → the plain rejection never says "Nothing was signed"', async () => {
+    mockSubmitSol.mockImplementationOnce(async (...a: unknown[]) => {
+      const opts = a[a.length - 1] as {onSigned?: (s: object) => void} | undefined;
+      // the real signer: a throw from onSigned stops it before its first broadcast and is rethrown plain
+      opts?.onSigned?.({signature: 'P1', lastValidBlockHeight: 1000, effectiveReferrerAddress: null, rawTransaction: RAW});
+      return sent('P1', 1000);
+    });
+    const setSpy = jest.spyOn(usePresaleOpenBuyStore, 'setState').mockImplementationOnce(() => {
+      throw new Error('storage timeout');
+    });
+    const r = show();
+    await waitFor(() => expect(r.getByText('Purchase failed')).toBeTruthy());
+    setSpy.mockRestore();
+    expect(r.queryByText(/Nothing was signed/)).toBeNull();
+    expect(r.queryByText(NETWORK_SUB)).toBeNull();
+    r.unmount();
+  });
+});
