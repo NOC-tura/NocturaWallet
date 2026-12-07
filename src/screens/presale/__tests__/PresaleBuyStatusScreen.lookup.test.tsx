@@ -31,12 +31,14 @@ jest.mock('../../../store/mmkv/instances', () => ({
 }));
 
 import {PresaleBuyStatusScreen} from '../PresaleBuyStatusScreen';
+import {usePresaleOpenBuyStore} from '../../../store/zustand/presaleOpenBuyStore';
+import {useWalletStore} from '../../../store/zustand/walletStore';
 
 const show = () =>
   render(
     <QueryClientProvider client={new QueryClient()}>
       <SafeAreaProvider initialMetrics={{insets: {top: 0, bottom: 0, left: 0, right: 0}, frame: {x: 0, y: 0, width: 0, height: 0}}}>
-        <PresaleBuyStatusScreen paymentToken="SOL" amountBaseUnits="1000000000" onDashboard={jest.fn()} />
+        <PresaleBuyStatusScreen paymentToken="SOL" amountBaseUnits="1000000000" onDashboard={jest.fn()} onClose={jest.fn()} />
       </SafeAreaProvider>
     </QueryClientProvider>,
   );
@@ -46,6 +48,9 @@ const rpcDown = async () => {
 const LANDED_FAILED = {value: {confirmationStatus: 'confirmed', slot: 9, err: {InstructionError: [0, 'Custom']}}};
 
 beforeEach(() => {
+  usePresaleOpenBuyStore.setState({buys: [], recorded: []});
+  // the screen signs nothing without a loaded wallet (it keys the open-buy registry)
+  useWalletStore.setState({publicKey: 'Buyer1111111111111111111111111111111111111'});
   mockSubmitSol.mockReset();
   mockStatus.mockReset();
   mockHeight.mockReset();

@@ -1,5 +1,6 @@
 import {getConnection} from '../solana/connection';
-import {getBalance, getTokenAccounts} from '../solana/queries';
+import {getBalance, getBalanceAtSlot, getTokenAccounts, getTokenAccountsAtSlot} from '../solana/queries';
+import type {AtSlot} from '../solana/queries';
 import {sumTokenBalancesByMint} from '../solana/tokenBalances';
 import {useWalletStore} from '../../store/zustand/walletStore';
 import {PublicKey} from '@solana/web3.js';
@@ -27,19 +28,30 @@ export interface SyncResult {
  * during a running sync for the same wallet gets that sync's promise; the slot is cleared when it settles.
  * A call for another wallet (wipe / import mid-read) starts its own read — the old one ends 'wallet changed'.
  */
-let inFlight: {publicKey: string; promise: Promise<SyncResult>} | null = null;
+type SyncEntry = {
+  publicKey: string;
+  /** the slot every read of this sync must have been answered at (or after); null = no floor */
+  minSlot: number | null;
+  promise: Promise<SyncResult>;
+};
+let inFlight: SyncEntry | null = null;
 
 export function forceSync(): Promise<SyncResult> {
   const publicKey = useWalletStore.getState().publicKey;
   if (!publicKey) {
     return Promise.resolve({success: false, partial: false, timestamp: Date.now(), error: 'No wallet loaded'});
   }
+  return startOrJoin(publicKey, null);
+}
+
+function startOrJoin(publicKey: string, minSlot: number | null): Promise<SyncResult> {
   if (inFlight && inFlight.publicKey === publicKey) {
     return inFlight.promise;
   }
-  const entry: {publicKey: string; promise: Promise<SyncResult>} = {
+  const entry: SyncEntry = {
     publicKey,
-    promise: runSync(publicKey).finally(() => {
+    minSlot,
+    promise: runSync(publicKey, minSlot).finally(() => {
       if (inFlight === entry) inFlight = null;
     }),
   };
@@ -47,7 +59,64 @@ export function forceSync(): Promise<SyncResult> {
   return entry.promise;
 }
 
-async function runSync(publicKey: string): Promise<SyncResult> {
+/** how many running syncs forceFreshSync waits out before it joins whatever runs (a bound, not a loop) */
+const FRESH_MAX_WAITS = 3;
+
+/**
+ * A sync whose figures reflect a change the caller knows has happened (a presale buy landed at `minSlot`).
+ * - A plain forceSync during a running read would join it, and that read may have been answered before
+ *   the change: its figure would be written under a fresh lastSyncedAt and shown as current. So a running
+ *   read is waited out, unless it already carries a floor at or above `minSlot`.
+ * - Starting after the change is not enough either (phone check 2026-12-06 review I1): a load-balanced
+ *   node still behind the landed slot answers with the old balance. With `minSlot`, every read must be
+ *   answered at that slot or later; a node behind it is asked once more, then the sync FAILS (the figure
+ *   is drawn stale, never the old one as current).
+ * - Without a slot (`null`) only the first guarantee holds: the running read is waited out once, then this
+ *   joins or starts a read.
+ * runSync never rejects, so the waits need no rejection handling.
+ */
+export async function forceFreshSync(minSlot: number | null = null): Promise<SyncResult> {
+  const publicKey = useWalletStore.getState().publicKey;
+  if (!publicKey) {
+    return forceSync();
+  }
+  let waited = false;
+  for (let i = 0; i < FRESH_MAX_WAITS; i++) {
+    const running = inFlight;
+    if (!running || running.publicKey !== publicKey) {
+      break;
+    }
+    const vouches = minSlot !== null && running.minSlot !== null && running.minSlot >= minSlot;
+    if (vouches || (minSlot === null && waited)) {
+      return running.promise;
+    }
+    await running.promise;
+    waited = true;
+  }
+  // re-review N1: the wallet may have changed during a wait (wipe / import) — never start a read for the old one
+  if (useWalletStore.getState().publicKey !== publicKey) {
+    return forceSync();
+  }
+  return startOrJoin(publicKey, minSlot);
+}
+
+/** the pause before a node found behind the landed slot is asked again */
+export const BEHIND_RETRY_MS = 1000;
+
+/** `read` answered at `minSlot` or later — asked twice at most; otherwise it fails like a failed read */
+async function atOrAfter<T>(read: () => Promise<AtSlot<T>>, minSlot: number): Promise<T> {
+  let r = await read();
+  if (r.slot < minSlot) {
+    await new Promise(res => setTimeout(res, BEHIND_RETRY_MS));
+    r = await read();
+    if (r.slot < minSlot) {
+      throw new Error(`node behind slot ${minSlot} (answered at ${r.slot})`);
+    }
+  }
+  return r.value;
+}
+
+async function runSync(publicKey: string, minSlot: number | null): Promise<SyncResult> {
 
   // Fix round 1 / 2: the wallet this sync belongs to. A wipe or import while the reads are in flight must
   // not let the old wallet's figures (or its failure) land on the new store.
@@ -65,10 +134,14 @@ async function runSync(publicKey: string): Promise<SyncResult> {
     const connection = getConnection();
     const pk = new PublicKey(publicKey);
 
-    const [solBalance, tokenAccounts] = await Promise.allSettled([
-      getBalance(connection, pk),
-      getTokenAccounts(connection, pk),
-    ]);
+    const [solBalance, tokenAccounts] = await Promise.allSettled(
+      minSlot === null
+        ? [getBalance(connection, pk), getTokenAccounts(connection, pk)]
+        : [
+            atOrAfter(() => getBalanceAtSlot(connection, pk), minSlot),
+            atOrAfter(() => getTokenAccountsAtSlot(connection, pk), minSlot),
+          ],
+    );
 
     // post-M1d R1 / r2-5: a sync counts only when EVERY read succeeded. A partial or total failure writes
     // nothing — not the balances, not the token list — so every figure keeps the age of the last fully

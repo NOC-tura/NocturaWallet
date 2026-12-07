@@ -20,5 +20,10 @@ export function presaleAllocationDisplay(a: {
   if (total <= 0n) {
     return {show: false, nocText: ''};
   }
-  return {show: true, nocText: formatBalanceForDisplay(total.toString(), NOC_DECIMALS, 2)};
+  // 2026-12-06 (owner): cut to the 2 shown decimals, never rounded up — the card must never show more NOC than
+  // the chain recorded (the purchase receipt is cut the same way; each figure is cut on its own, so a total and
+  // the sum of shown receipts can differ by 0.01). Below 0.01 the formatter's "<0.01" stays.
+  const unit = 10n ** BigInt(NOC_DECIMALS - 2);
+  const shown = total >= unit ? total - (total % unit) : total;
+  return {show: true, nocText: formatBalanceForDisplay(shown.toString(), NOC_DECIMALS, 2)};
 }

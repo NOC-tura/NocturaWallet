@@ -17,6 +17,7 @@ import {useSecureSettingsStore} from '../../store/zustand/secureSettingsStore';
 import {useShieldedStore} from '../../store/zustand/shieldedStore';
 import {useSessionStore} from '../../store/zustand/sessionStore';
 import {clearAllStores} from '../../store/mmkv/instances';
+import {resetOpenBuys} from '../../modules/presale/openBuys';
 import {isShieldedEnabled} from '../../constants/features';
 import {a0WipeRisk} from '../../modules/shielded/a0/noteStore';
 
@@ -52,6 +53,9 @@ export function WipeWalletScreen() {
       usePublicSettingsStore.getState().reset();
       useSecureSettingsStore.getState().reset();
       useShieldedStore.getState().reset();
+      // the presale open-buy registry belongs to the wallet being wiped: left in memory it would gate the
+      // next wallet and write itself back to storage
+      resetOpenBuys();
       // Resetting the Zustand stores does not clear MMKV: shielded notes, the
       // merkle sync cache, the address book, the derivation scheme and the
       // PIN-lockout counters live there and used to survive a wipe.

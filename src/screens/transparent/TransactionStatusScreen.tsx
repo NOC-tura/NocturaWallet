@@ -124,6 +124,12 @@ export interface TransactionStatusScreenProps {
   intent: TransferIntent;
   onDashboard: () => void;
   onViewDetails?: (signature: string) => void;
+  /**
+   * Whether #21 is the screen on top. Done pushes the tabs above the Send modal and leaves #21 mounted, so
+   * its Back handling must exist only while it is focused — otherwise it swallowed Back everywhere above it
+   * (presale-buy-resend review I1). Default true.
+   */
+  isFocused?: boolean;
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
@@ -142,6 +148,7 @@ export function TransactionStatusScreen({
   intent,
   onDashboard,
   onViewDetails,
+  isFocused = true,
 }: TransactionStatusScreenProps) {
   const [stage, setStage] = useState<Stage>('submitting');
   const [signature, setSignature] = useState<string | null>(null);
@@ -588,6 +595,9 @@ export function TransactionStatusScreen({
   const backBlocked = IN_FLIGHT.includes(stage);
   const backIsDone = stage === 'stuck' || stage === 'unreachable' || (stage === 'failed' && lookupUnknown);
   useEffect(() => {
+    if (!isFocused) {
+      return;
+    }
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (backBlocked) {
         Alert.alert(TX_BACK_BLOCKED_TITLE, TX_BACK_BLOCKED_BODY);
@@ -600,7 +610,7 @@ export function TransactionStatusScreen({
       return false;
     });
     return () => sub.remove();
-  }, [backBlocked, backIsDone, onDashboard]); // eslint-disable-line react-hooks/exhaustive-deps -- leave() only wraps onDashboard
+  }, [isFocused, backBlocked, backIsDone, onDashboard]); // eslint-disable-line react-hooks/exhaustive-deps -- leave() only wraps onDashboard
 
   // ── Copy helper ────────────────────────────────────────────────────────────
   const handleCopySig = () => {

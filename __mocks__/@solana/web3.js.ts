@@ -349,6 +349,8 @@ export class Connection {
     return 1_000_000_000; // 1 SOL
   });
 
+  getBalanceAndContext = jest.fn(async (_publicKey: PublicKey) => ({context: {slot: 1}, value: 1_000_000_000}));
+
   getLatestBlockhash = jest.fn(
     async (_commitmentOrConfig?: unknown): Promise<{
       blockhash: string;

@@ -1,4 +1,4 @@
-import {forceSync, registerBackgroundTask, SyncResult} from '../backgroundSyncModule';
+import {forceFreshSync, forceSync, registerBackgroundTask, SyncResult} from '../backgroundSyncModule';
 import {useWalletStore} from '../../../store/zustand/walletStore';
 
 // Mock Solana connection and queries
@@ -9,6 +9,8 @@ jest.mock('../../solana/connection', () => ({
 jest.mock('../../solana/queries', () => ({
   getBalance: jest.fn(),
   getTokenAccounts: jest.fn(),
+  getBalanceAtSlot: jest.fn(),
+  getTokenAccountsAtSlot: jest.fn(),
 }));
 
 // Mock TokenManager so fetchVerifiedList doesn't make real HTTP calls.
@@ -28,11 +30,13 @@ jest.mock('../../tokens/tokenMetadata', () => ({
   saveCachedMetadata: jest.fn(),
 }));
 
-import {getBalance, getTokenAccounts} from '../../solana/queries';
+import {getBalance, getBalanceAtSlot, getTokenAccounts, getTokenAccountsAtSlot} from '../../solana/queries';
 import {NOC_MINT} from '../../../constants/programs';
 
 const mockGetBalance = getBalance as jest.MockedFunction<typeof getBalance>;
 const mockGetTokenAccounts = getTokenAccounts as jest.MockedFunction<typeof getTokenAccounts>;
+const mockBalanceAt = getBalanceAtSlot as jest.MockedFunction<typeof getBalanceAtSlot>;
+const mockTokensAt = getTokenAccountsAtSlot as jest.MockedFunction<typeof getTokenAccountsAtSlot>;
 
 const TEST_PUBLIC_KEY = 'DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy';
 
@@ -335,6 +339,218 @@ describe('backgroundSyncModule', () => {
 
       expect(result.success).toBe(false);
       expect(result.error).toBe('sol: 429 Too Many Requests; tokens: ECONNREFUSED');
+    });
+  });
+
+  // phone check 2026-12-06: after a presale buy lands, the balance must come from a read that STARTED after it
+  describe('forceFreshSync', () => {
+    // a failing test here must not leave a queued once-answer for the next test (clearAllMocks keeps them)
+    afterEach(() => {
+      mockGetBalance.mockReset();
+      mockGetTokenAccounts.mockReset();
+    });
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      let reject!: (e: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return {promise, resolve, reject};
+    };
+
+    it('a read in flight (answered before the change) is not joined: its figure is replaced by a new read', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const before = deferred<bigint>();
+      mockGetBalance.mockImplementationOnce(() => before.promise).mockResolvedValueOnce(BigInt(300));
+      mockGetTokenAccounts.mockResolvedValue([]);
+      const running = forceSync();
+      const fresh = forceFreshSync();
+      const joined = fresh === running;
+      before.resolve(BigInt(700)); // the pre-buy figure arrives (resolved first: a failure leaves no read in flight)
+      expect(joined).toBe(false);
+      await expect(running).resolves.toMatchObject({solBalance: '700'});
+      await expect(fresh).resolves.toMatchObject({success: true, solBalance: '300'});
+      expect(mockGetBalance).toHaveBeenCalledTimes(2);
+      expect(useWalletStore.getState().solBalance).toBe('300');
+    });
+
+    it('control: a plain forceSync at the same moment joins the read and keeps the pre-change figure', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const before = deferred<bigint>();
+      mockGetBalance.mockImplementationOnce(() => before.promise);
+      mockGetTokenAccounts.mockResolvedValue([]);
+      const running = forceSync();
+      const joined = forceSync();
+      before.resolve(BigInt(700));
+      expect(joined).toBe(running);
+      await expect(joined).resolves.toMatchObject({solBalance: '700'});
+      expect(mockGetBalance).toHaveBeenCalledTimes(1);
+    });
+
+    it('nothing in flight → one read, like forceSync', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      mockGetBalance.mockResolvedValueOnce(BigInt(5));
+      mockGetTokenAccounts.mockResolvedValue([]);
+      await expect(forceFreshSync()).resolves.toMatchObject({success: true, solBalance: '5'});
+      expect(mockGetBalance).toHaveBeenCalledTimes(1);
+    });
+
+    it('the read in flight fails → a new read still runs', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const before = deferred<bigint>();
+      mockGetBalance.mockImplementationOnce(() => before.promise).mockResolvedValueOnce(BigInt(9));
+      mockGetTokenAccounts.mockResolvedValue([]);
+      const running = forceSync();
+      const fresh = forceFreshSync();
+      before.reject(new Error('boom'));
+      await expect(running).resolves.toMatchObject({success: false});
+      await expect(fresh).resolves.toMatchObject({success: true, solBalance: '9'});
+    });
+
+    it('several fresh calls during one read share ONE new read', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const before = deferred<bigint>();
+      mockGetBalance.mockImplementationOnce(() => before.promise).mockResolvedValueOnce(BigInt(4));
+      mockGetTokenAccounts.mockResolvedValue([]);
+      const running = forceSync();
+      const a = forceFreshSync();
+      const b = forceFreshSync();
+      before.resolve(BigInt(1));
+      const [rr, ra, rb] = await Promise.all([running, a, b]);
+      expect(rr.solBalance).toBe('1');
+      expect(ra).toBe(rb);
+      expect(ra.solBalance).toBe('4');
+      expect(mockGetBalance).toHaveBeenCalledTimes(2);
+    });
+
+    it('no wallet → the same "No wallet loaded" result as forceSync, no read', async () => {
+      await expect(forceFreshSync()).resolves.toMatchObject({success: false, error: 'No wallet loaded'});
+      expect(mockGetBalance).not.toHaveBeenCalled();
+    });
+  });
+
+  // 2026-12-06 review I1: a sync after a landed buy must be answered at (or after) the landed slot
+  describe('forceFreshSync with the landed slot', () => {
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>(res => {
+        resolve = res;
+      });
+      return {promise, resolve};
+    };
+    afterEach(() => {
+      mockGetBalance.mockReset();
+      mockGetTokenAccounts.mockReset();
+      mockBalanceAt.mockReset();
+      mockTokensAt.mockReset();
+    });
+
+    it('both reads at or after the slot → written as current', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      mockBalanceAt.mockResolvedValue({value: BigInt(300), slot: 100});
+      mockTokensAt.mockResolvedValue({value: [], slot: 101});
+      await expect(forceFreshSync(100)).resolves.toMatchObject({success: true, solBalance: '300'});
+      expect(useWalletStore.getState().solBalance).toBe('300');
+      expect(mockGetBalance).not.toHaveBeenCalled(); // the slot-less read is not used
+    });
+
+    it('a node behind the slot twice → nothing written, the sync FAILS (stale, never the old figure as current)', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      useWalletStore.getState().updateBalances('700', '0', {});
+      const syncedBefore = useWalletStore.getState().lastSyncedAt;
+      mockBalanceAt.mockResolvedValue({value: BigInt(700), slot: 99}); // the pre-buy answer
+      mockTokensAt.mockResolvedValue({value: [], slot: 100});
+      const r = await forceFreshSync(100);
+      expect(r.success).toBe(false);
+      expect(r.error).toContain('behind slot 100');
+      expect(mockBalanceAt).toHaveBeenCalledTimes(2); // asked once more
+      expect(useWalletStore.getState().lastSyncedAt).toBe(syncedBefore);
+      expect(useWalletStore.getState().lastSyncFailedAt).not.toBeNull();
+    });
+
+    it('a node behind the slot, then caught up on the second ask → the new figure is written', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      mockBalanceAt
+        .mockResolvedValueOnce({value: BigInt(700), slot: 99})
+        .mockResolvedValueOnce({value: BigInt(300), slot: 100});
+      mockTokensAt.mockResolvedValue({value: [], slot: 100});
+      await expect(forceFreshSync(100)).resolves.toMatchObject({success: true, solBalance: '300'});
+      expect(mockBalanceAt).toHaveBeenCalledTimes(2);
+    });
+
+    it('the token read behind the slot fails the sync too', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      mockBalanceAt.mockResolvedValue({value: BigInt(300), slot: 100});
+      mockTokensAt.mockResolvedValue({value: [], slot: 50});
+      await expect(forceFreshSync(100)).resolves.toMatchObject({success: false});
+      expect(mockTokensAt).toHaveBeenCalledTimes(2);
+    });
+
+    it('a running sync with no floor is waited out, then a read with the floor runs', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const before = deferred<bigint>();
+      mockGetBalance.mockImplementationOnce(() => before.promise);
+      mockGetTokenAccounts.mockResolvedValue([]);
+      mockBalanceAt.mockResolvedValue({value: BigInt(300), slot: 100});
+      mockTokensAt.mockResolvedValue({value: [], slot: 100});
+      const running = forceSync();
+      const fresh = forceFreshSync(100);
+      before.resolve(BigInt(700));
+      await expect(running).resolves.toMatchObject({solBalance: '700'});
+      await expect(fresh).resolves.toMatchObject({success: true, solBalance: '300'});
+      expect(useWalletStore.getState().solBalance).toBe('300');
+    });
+
+    it('a running sync whose floor is at or above the slot vouches for it → joined, no second read', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const bal = deferred<{value: bigint; slot: number}>();
+      mockBalanceAt.mockImplementationOnce(() => bal.promise);
+      mockTokensAt.mockResolvedValue({value: [], slot: 120});
+      const first = forceFreshSync(120);
+      await Promise.resolve(); // let it register
+      const second = forceFreshSync(100);
+      bal.resolve({value: BigInt(300), slot: 120});
+      const [a, b] = await Promise.all([first, second]);
+      expect(b).toBe(a);
+      expect(mockBalanceAt).toHaveBeenCalledTimes(1);
+    });
+
+    it('re-review N1: the wallet changes during the wait → no read for the OLD wallet; the new wallet\'s sync is not displaced', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const before = deferred<bigint>();
+      const newBal = deferred<bigint>();
+      mockGetBalance.mockImplementationOnce(() => before.promise).mockImplementationOnce(() => newBal.promise);
+      mockGetTokenAccounts.mockResolvedValue([]);
+      mockBalanceAt.mockResolvedValue({value: BigInt(300), slot: 100});
+      mockTokensAt.mockResolvedValue({value: [], slot: 100});
+      const old = forceSync();
+      const fresh = forceFreshSync(100);
+      useWalletStore.getState().reset();
+      useWalletStore.getState().setPublicKey('NewWallet1111');
+      const newSync = forceSync(); // the new wallet's own read
+      before.resolve(BigInt(700));
+      await old;
+      await Promise.resolve();
+      expect(forceSync()).toBe(newSync); // still the slot holder
+      newBal.resolve(BigInt(5));
+      await expect(fresh).resolves.toMatchObject({solBalance: '5'}); // it joined the new wallet's read
+      expect(mockBalanceAt).not.toHaveBeenCalled(); // never read for the old wallet
+      expect(useWalletStore.getState().solBalance).toBe('5');
+    });
+
+    it('a running sync with a LOWER floor does not vouch → waited out, then read again with the higher floor', async () => {
+      useWalletStore.getState().setPublicKey(TEST_PUBLIC_KEY);
+      const bal = deferred<{value: bigint; slot: number}>();
+      mockBalanceAt.mockImplementationOnce(() => bal.promise).mockResolvedValue({value: BigInt(100), slot: 130});
+      mockTokensAt.mockResolvedValue({value: [], slot: 130});
+      const first = forceFreshSync(100);
+      await Promise.resolve();
+      const second = forceFreshSync(130);
+      bal.resolve({value: BigInt(300), slot: 110});
+      await expect(first).resolves.toMatchObject({solBalance: '300'});
+      await expect(second).resolves.toMatchObject({success: true, solBalance: '100'});
+      expect(mockBalanceAt).toHaveBeenCalledTimes(2);
     });
   });
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import {render} from '@testing-library/react-native';
+import {render, fireEvent, waitFor} from '@testing-library/react-native';
 import {WipeWalletScreen} from '../WipeWalletScreen';
 
 jest.mock('../../../modules/keychain/keychainModule', () => ({
@@ -35,6 +35,9 @@ const mockShielded = {current: true};
 const mockWipeRisk = jest.fn(() => mockRisk.current);
 jest.mock('../../../modules/shielded/a0/noteStore', () => ({a0WipeRisk: () => mockWipeRisk()}));
 jest.mock('../../../constants/features', () => ({isShieldedEnabled: () => mockShielded.current}));
+
+const mockResetOpenBuys = jest.fn();
+jest.mock('../../../modules/presale/openBuys', () => ({resetOpenBuys: () => mockResetOpenBuys()}));
 
 jest.mock('@react-navigation/native', () => ({
   useNavigation: () => ({reset: jest.fn(), goBack: jest.fn()}),
@@ -101,5 +104,15 @@ describe('WipeWalletScreen — the shielded warning reads the A0 note store (M1b
     const {queryByTestId} = render(<WipeWalletScreen />);
     expect(queryByTestId('shielded-warning')).toBeNull();
     expect(mockWipeRisk).not.toHaveBeenCalled();
+  });
+});
+
+describe('WipeWalletScreen — presale-buy-resend (re-review R5)', () => {
+  it('5g: a wipe resets the open-buy registry in memory (it would otherwise gate, and write itself back for, the next wallet)', async () => {
+    mockResetOpenBuys.mockClear();
+    const {getByTestId} = render(<WipeWalletScreen />);
+    fireEvent.changeText(getByTestId('delete-input'), 'DELETE');
+    fireEvent.press(getByTestId('wipe-button'));
+    await waitFor(() => expect(mockResetOpenBuys).toHaveBeenCalledTimes(1));
   });
 });

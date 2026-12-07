@@ -1,3 +1,8 @@
+// presale-buy-resend: every bounded call ends after at most 60 ms in this suite (the real bounds are asserted in 1h)
+jest.mock('../../solana/withTimeout', () => {
+  const actual = jest.requireActual('../../solana/withTimeout') as typeof import('../../solana/withTimeout');
+  return {...actual, withTimeout: <T,>(p: Promise<T>, ms: number, label?: string) => actual.withTimeout(p, Math.min(ms, 60), label)};
+});
 import {PublicKey, SystemProgram} from '@solana/web3.js';
 import {
   derivePresalePdas,
@@ -426,6 +431,10 @@ import {
   submitPresaleBuyStablecoin,
 } from '../presaleBuyModule';
 import {useReferralCaptureStore} from '../../../store/zustand/referralCaptureStore';
+import {base58} from '@scure/base';
+import {estimatePriorityFee} from '../../solana/priorityFee';
+import {maybeSentOf} from '../../solana/landedSignature';
+import {PRE_SIGN_READ_TIMEOUT_MS, BROADCAST_TRY_TIMEOUT_MS} from '../presaleBuyModule';
 
 // Stub the connection + signing dependencies the submit* path reaches into so we
 // can build (and inspect) the tx without real RPC / keychain.
@@ -577,7 +586,7 @@ describe('Task 4 — bundle register_referrer into the buy tx', () => {
         .spyOn(presaleBuyModule, 'fetchAllocationRef')
         .mockResolvedValue({exists: false, referrer: null, purchaseCount: 0});
       const res = await submitPresaleBuySol(2_000_000_000n, SCHEME);
-      expect(res.signature).toBe('sig-deadbeef');
+      expect(res.signature).toBe(base58.encode(new Uint8Array(64).fill(0xab)));
       expect(res.lastValidBlockHeight).toBe(1);
       expect(res.effectiveReferrerAddress).toBe(CAPTURED_REF);
     });
@@ -598,7 +607,7 @@ describe('Task 4 — bundle register_referrer into the buy tx', () => {
         .spyOn(presaleBuyModule, 'fetchAllocationRef')
         .mockResolvedValue({exists: false, referrer: null, purchaseCount: 0});
       const res = await submitPresaleBuyStablecoin('USDC', 25_000_000n, SCHEME);
-      expect(res.signature).toBe('sig-deadbeef');
+      expect(res.signature).toBe(base58.encode(new Uint8Array(64).fill(0xab)));
       expect(res.lastValidBlockHeight).toBe(1);
       expect(res.effectiveReferrerAddress).toBe(CAPTURED_REF);
     });
@@ -609,6 +618,150 @@ describe('Task 4 — bundle register_referrer into the buy tx', () => {
         .mockResolvedValue({exists: false, referrer: null, purchaseCount: 0});
       const res = await submitPresaleBuyStablecoin('USDC', 25_000_000n, SCHEME);
       expect(res.effectiveReferrerAddress).toBeNull();
+    });
+  });
+
+  describe('presale-buy-resend: the signed buy is reported at once and every call is bounded', () => {
+    // the web3.js mock's tx.sign() fills the signature with 0xab (__mocks__/@solana/web3.js.ts)
+    const SIGNED = base58.encode(new Uint8Array(64).fill(0xab));
+    const never = () => new Promise<never>(() => undefined);
+    const connectionWith = (send: jest.Mock, blockhash: () => Promise<unknown> = async () => ({blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 7})) =>
+      jest.spyOn(connectionMod, 'getConnection').mockReturnValue({getLatestBlockhash: blockhash, sendRawTransaction: send} as never);
+    const noAllocation = () =>
+      jest.spyOn(presaleBuyModule, 'fetchAllocationRef').mockResolvedValue({exists: false, referrer: null, purchaseCount: 0});
+
+    it('1a: every try throws → maybe-sent with the locally known signature, the expiry and the referrer', async () => {
+      useReferralCaptureStore.getState().setCapturedReferrer(CAPTURED_REF);
+      noAllocation();
+      const send = jest.fn(async () => {
+        throw new Error('socket hang up');
+      });
+      connectionWith(send);
+      const err = await submitPresaleBuySol(2_000_000_000n, SCHEME).catch((e: unknown) => e);
+      expect(maybeSentOf(err)).toEqual({signature: SIGNED, lastValidBlockHeight: 7});
+      expect((err as {effectiveReferrerAddress?: unknown}).effectiveReferrerAddress).toBe(CAPTURED_REF);
+      expect((err as Error).message).toBe('socket hang up');
+      expect(send).toHaveBeenCalledTimes(3);
+    }, 15_000);
+
+    it('1b (Review Focus 1): try 1 throws, tries 2–3 are refused by preflight → still maybe-sent', async () => {
+      noAllocation();
+      const send = jest.fn().mockRejectedValueOnce(new Error('timeout')).mockRejectedValue(new Error('Transaction simulation failed: This transaction has already been processed'));
+      connectionWith(send);
+      const err = await submitPresaleBuySol(2_000_000_000n, SCHEME).catch((e: unknown) => e);
+      expect(maybeSentOf(err)).toEqual({signature: SIGNED, lastValidBlockHeight: 7});
+      expect((err as {effectiveReferrerAddress?: unknown}).effectiveReferrerAddress).toBeNull();
+    }, 15_000);
+
+    it('1c: try 1 throws, try 2 succeeds → a normal return with the LOCAL signature; the same bytes were sent both times', async () => {
+      noAllocation();
+      const send = jest.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValue('whatever-the-node-says');
+      connectionWith(send);
+      const res = await submitPresaleBuySol(2_000_000_000n, SCHEME);
+      expect(res).toEqual({signature: SIGNED, lastValidBlockHeight: 7, effectiveReferrerAddress: null});
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1][0]).toBe(send.mock.calls[0][0]);
+    }, 15_000);
+
+    it('1d: the stablecoin signer does the same', async () => {
+      useReferralCaptureStore.getState().setCapturedReferrer(CAPTURED_REF);
+      noAllocation();
+      const send = jest.fn(async () => {
+        throw new Error('socket hang up');
+      });
+      connectionWith(send);
+      const onSigned = jest.fn();
+      const err = await submitPresaleBuyStablecoin('USDC', 25_000_000n, SCHEME, {onSigned}).catch((e: unknown) => e);
+      expect(maybeSentOf(err)).toEqual({signature: SIGNED, lastValidBlockHeight: 7});
+      expect((err as {effectiveReferrerAddress?: unknown}).effectiveReferrerAddress).toBe(CAPTURED_REF);
+      expect(onSigned).toHaveBeenCalledTimes(1);
+    }, 15_000);
+
+    it('1e (control): the blockhash read fails → a plain error, onSigned never called, nothing broadcast', async () => {
+      noAllocation();
+      const send = jest.fn();
+      const onSigned = jest.fn();
+      connectionWith(send, async () => {
+        throw new Error('rpc down');
+      });
+      const err = await submitPresaleBuySol(2_000_000_000n, SCHEME, {onSigned}).catch((e: unknown) => e);
+      expect((err as Error).message).toBe('rpc down');
+      expect(maybeSentOf(err)).toBeNull();
+      expect(onSigned).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('1f (Review Focus 2): a broadcast try that never settles → three bounded tries, then maybe-sent', async () => {
+      noAllocation();
+      const send = jest.fn(never);
+      connectionWith(send);
+      const err = await submitPresaleBuySol(2_000_000_000n, SCHEME).catch((e: unknown) => e);
+      expect(maybeSentOf(err)).toEqual({signature: SIGNED, lastValidBlockHeight: 7});
+      expect(send).toHaveBeenCalledTimes(3);
+    }, 15_000);
+
+    describe.each(['blockhash', 'referrer', 'priority fee', 'treasury'] as const)('1g: the %s read never settles', which => {
+      it('→ a plain timeout error; nothing signed, nothing broadcast', async () => {
+        noAllocation();
+        const send = jest.fn();
+        const onSigned = jest.fn();
+        connectionWith(send, which === 'blockhash' ? never : undefined);
+        if (which === 'referrer') jest.spyOn(presaleBuyModule, 'resolveReferrer').mockImplementation(never);
+        if (which === 'treasury') jest.spyOn(presaleBuyModule, 'fetchTreasury').mockImplementation(never);
+        if (which === 'priority fee') (estimatePriorityFee as jest.Mock).mockImplementationOnce(never);
+        const err = await submitPresaleBuySol(2_000_000_000n, SCHEME, {onSigned}).catch((e: unknown) => e);
+        expect((err as Error).name).toBe('TimeoutError');
+        expect((err as Error).message).toContain(`${which} read timed out`);
+        expect(maybeSentOf(err)).toBeNull();
+        expect(onSigned).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      });
+    });
+
+    it('1k: mutating the bytes handed to onSigned cannot change what is broadcast', async () => {
+      noAllocation();
+      const send = jest.fn(async (_raw: Uint8Array) => 'x');
+      connectionWith(send);
+      await submitPresaleBuySol(2_000_000_000n, SCHEME, {onSigned: s => s.rawTransaction.fill(0)});
+      expect(send.mock.calls[0][0].some(b => b !== 0)).toBe(true);
+    });
+
+    it('1h: the real bounds — three tries fit inside a blockhash (about 60 s)', () => {
+      expect(PRE_SIGN_READ_TIMEOUT_MS).toBe(12_000);
+      expect(BROADCAST_TRY_TIMEOUT_MS).toBe(12_000);
+      expect(3 * (BROADCAST_TRY_TIMEOUT_MS + 800)).toBeLessThan(45_000);
+    });
+
+    it('1i: onSigned gets the signature, expiry, referrer and the bytes BEFORE the first broadcast', async () => {
+      useReferralCaptureStore.getState().setCapturedReferrer(CAPTURED_REF);
+      noAllocation();
+      const order: string[] = [];
+      // typed parameter: `send.mock.calls[0][0]` below must type-check (TS2493 on a parameterless mock)
+      const send = jest.fn(async (_raw: Uint8Array) => {
+        order.push('send');
+        return 'x';
+      });
+      connectionWith(send);
+      const onSigned = jest.fn(() => {
+        order.push('signed');
+      });
+      await submitPresaleBuySol(2_000_000_000n, SCHEME, {onSigned});
+      expect(order).toEqual(['signed', 'send']);
+      expect(onSigned).toHaveBeenCalledWith({signature: SIGNED, lastValidBlockHeight: 7, effectiveReferrerAddress: CAPTURED_REF, rawTransaction: send.mock.calls[0][0]});
+    });
+
+    it('1j: onSigned throws → nothing is broadcast and the error is plain (the buy cannot have left the device)', async () => {
+      noAllocation();
+      const send = jest.fn();
+      connectionWith(send);
+      const err = await submitPresaleBuySol(2_000_000_000n, SCHEME, {
+        onSigned: () => {
+          throw new Error('registry write failed');
+        },
+      }).catch((e: unknown) => e);
+      expect((err as Error).message).toBe('registry write failed');
+      expect(maybeSentOf(err)).toBeNull();
+      expect(send).not.toHaveBeenCalled();
     });
   });
 });

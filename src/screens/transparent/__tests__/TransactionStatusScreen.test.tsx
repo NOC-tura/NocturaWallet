@@ -879,6 +879,30 @@ describe('fix round 2 — a look-up that could not be answered never signs; Back
     r.unmount();
   });
 
+  it('6a: #21 left with Done on "slow" and no longer focused → it handles no Back at all (it used to swallow Back on the dashboard)', async () => {
+    mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 1000});
+    mockGetSignatureStatus.mockResolvedValue({value: null});
+    mockGetBlockHeight.mockResolvedValue(0);
+    const onDashboard = jest.fn();
+    const ui = (isFocused: boolean) => withSafeArea(<TransactionStatusScreen intent={token} onDashboard={onDashboard} onViewDetails={jest.fn()} isFocused={isFocused} />);
+    const r = render(ui(true));
+    await waitFor(() => expect(r.getByText('Broadcasting transaction…')).toBeTruthy());
+    const realNow = Date.now.bind(Date);
+    nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + 91_000);
+    await waitFor(() => expect(r.getByText('Taking longer than usual')).toBeTruthy(), {timeout: 5_000});
+    fireEvent.press(r.getByTestId('tx-status-done'));
+    expect(onDashboard).toHaveBeenCalledTimes(1);
+    expect(backHandlers.length).toBe(1); // positive control: focused, it does listen
+    r.rerender(ui(false)); // the dashboard is above it now
+    await waitFor(() => expect(backHandlers.length).toBe(0));
+    expect(onDashboard).toHaveBeenCalledTimes(1);
+    r.rerender(ui(true)); // focus returns (Back on the dashboard above it)
+    await waitFor(() => expect(backHandlers.length).toBe(1));
+    expect(pressBack()).toBe(true); // still "slow": Back is Done again
+    expect(onDashboard).toHaveBeenCalledTimes(2);
+    r.unmount();
+  }, 20_000);
+
   it('Rm2: a Retry after an issued attempt says "Sending again…", never "Nothing has been sent yet"', async () => {
     mockSubmit.mockResolvedValueOnce({signature: 'S1', lastValidBlockHeight: 1000}).mockImplementationOnce(() => new Promise(() => undefined));
     mockGetSignatureStatus.mockResolvedValue(LANDED_FAILED);
